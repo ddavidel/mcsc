@@ -126,6 +126,30 @@ manager.import_folder("C:/old-server", found.server_type, found.version, name="O
   regardless of the archive. A `java_path` that doesn't exist on this machine becomes `java`.
 - `progress=(done, total)` callbacks are called from the worker thread.
 
+### Changing version
+
+Move a stopped server to another version of the same type, keeping world, config, plugins
+and mods (they are not updated):
+
+```python
+backup = manager.change_version(server, "1.21.5")              # blocking, returns the backup
+await manager.change_version_async(server, "1.21.5", backup=False)
+```
+
+- A `before_upgrade` backup is written first (`backup=True`, default); if it fails nothing
+  changes. Free disk space for the download is checked first (`InsufficientDiskSpaceError`).
+- **Vanilla/Paper/Fabric**: the new jar is downloaded to `server.jar.new` and swapped in only
+  when complete. **Forge**: the new installer is run over `server/`; `user_jvm_args.txt` is
+  kept and the args file of the new version must exist (`InstallError` otherwise).
+- **All or nothing**: `config.version` and the registry change only on success. On failure
+  the old jar is put back (Forge: the backup is restored; without a backup only
+  `user_jvm_args.txt` is put back).
+- **Interruptions**: a `.mcsc-upgrade` marker sits in the server folder while the change
+  runs; `cleanup_temporary_files()` rolls back (or completes) an interrupted change.
+- Downgrades are allowed, but Minecraft can't downgrade worlds: always keep the backup.
+- Same rules as backups: stopped servers only (`ServerRunningError`), busy lock
+  (`server.operation == "change version"`, `ServerBusyError`).
+
 ### Logging
 
 The library logs on the `mcsc` logger and installs no handlers. Configure it from the app:
