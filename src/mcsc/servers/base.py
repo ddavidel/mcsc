@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import re
 from collections import deque
 from collections.abc import Callable
@@ -206,6 +207,74 @@ class MinecraftServer:
         download_file(download_url, self.jar_path)
         if accept_eula:
             self.accept_eula()
+
+    # -------------------------------------------------------- version change
+
+    CHANGE_VERSION_FREE_SPACE: ClassVar[int] = 100 * 1024 * 1024
+    """Free disk space (bytes) required to change version (download of the new files)."""
+
+    CHANGE_VERSION_ATOMIC: ClassVar[bool] = True
+    """A failed :meth:`change_version` leaves the files exactly as they were.
+
+    ``False`` for Forge (the installer rewrites many files): a failed change
+    can only be fully undone by restoring a backup.
+    """
+
+    @property
+    def _new_jar_path(self) -> Path:
+        return self.jar_path.with_name(self.jar_path.name + ".new")
+
+    @property
+    def _old_jar_path(self) -> Path:
+        return self.jar_path.with_name(self.jar_path.name + ".old")
+
+    def change_version(self, download_url: str, version: str) -> None:
+        """Replace the server files with those of ``version``, keeping world and config. Blocking.
+
+        Vanilla/Paper/Fabric: the new jar is downloaded next to the current one
+        and swapped in only once complete; on failure the old jar is put back.
+        On failure ``config.version`` is unchanged. The world is upgraded by
+        Minecraft itself on the next start.
+
+        Prefer :meth:`mcsc.ServerManager.change_version`, which also backs up,
+        holds the busy lock, saves the registry and survives interruptions.
+        """
+        self._apply_version_change(download_url, version)
+        self._commit_version_change()
+
+    def _check_can_change_version(self) -> None:
+        if self.is_active:
+            raise ServerRunningError(
+                f"Can't change version of server {self.name!r} while it's {self.state}"
+            )
+
+    def _apply_version_change(self, download_url: str, version: str) -> None:
+        """Install ``version`` and set ``config.version``, keeping what :meth:`_rollback_version_change` needs."""
+        self._check_can_change_version()
+        logger.info("Changing %r to version %s", self, version)
+        jar, new, old = self.jar_path, self._new_jar_path, self._old_jar_path
+        old.unlink(missing_ok=True)
+        try:
+            download_file(download_url, new)
+            if jar.exists():
+                os.replace(jar, old)
+            os.replace(new, jar)
+        except BaseException:
+            self._rollback_version_change()
+            raise
+        self.config.version = version
+
+    def _commit_version_change(self) -> None:
+        """Drop the copies kept for a rollback."""
+        self._old_jar_path.unlink(missing_ok=True)
+
+    def _rollback_version_change(self) -> None:
+        """Put back the files saved by :meth:`_apply_version_change` (``config.version`` is untouched)."""
+        new = self._new_jar_path
+        new.unlink(missing_ok=True)
+        new.with_name(new.name + ".part").unlink(missing_ok=True)
+        if self._old_jar_path.exists():
+            os.replace(self._old_jar_path, self.jar_path)
 
     # ------------------------------------------------------------- lifecycle
 

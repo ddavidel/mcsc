@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 
 _EULA_TRUE_RE = re.compile(rb"^\s*eula\s*=\s*true\s*$", re.M | re.I)
 
+VERSION_CHANGE_MARKER = ".mcsc-upgrade"
+"""File written in the server folder while :meth:`ServerManager.change_version` runs."""
+
 
 @dataclass(frozen=True)
 class ArchiveInfo:
@@ -74,9 +77,10 @@ class ServerManager:
     ``servers_dir/../backups``), outside the server folders so they are never
     included in later backups. ``app_version`` is written to backup manifests.
 
-    Backup, restore and export require the server to be stopped. Only one
-    backup, restore, export or delete may run on a server at a time; while one
-    runs the server can't be started (:class:`~mcsc.exceptions.ServerBusyError`).
+    Backup, restore, export and version change require the server to be
+    stopped. Only one backup, restore, export, version change or delete may run
+    on a server at a time; while one runs the server can't be started
+    (:class:`~mcsc.exceptions.ServerBusyError`).
     """
 
     def __init__(
@@ -423,6 +427,8 @@ class ServerManager:
         server: MinecraftServer,
         archive: Path,
         progress: ProgressCallback | None,
+        *,
+        safety_backup: bool = True,
     ) -> Backup | None:
         manifest = read_manifest(archive)
         if manifest.server_type is not server.config.server_type:
@@ -431,7 +437,9 @@ class ServerManager:
                 f"({manifest.server_type.label}, server is {server.config.server_type.label})"
             )
         safety = (
-            self._write_backup(server, BackupKind.BEFORE_RESTORE) if server.path.is_dir() else None
+            self._write_backup(server, BackupKind.BEFORE_RESTORE)
+            if safety_backup and server.path.is_dir()
+            else None
         )
 
         path = server.path
@@ -491,6 +499,133 @@ class ServerManager:
         archive = backup.path if isinstance(backup, Backup) else Path(backup)
         with self._hold(server, "restore", require_stopped=True):
             return await asyncio.to_thread(self._restore, server, archive, progress)
+
+    # ------------------------------------------------------- version change
+
+    def _change_version(
+        self,
+        server: MinecraftServer,
+        version: str,
+        backup: bool,
+        progress: ProgressCallback | None,
+    ) -> Backup | None:
+        if not version:
+            raise ValueError("Server version can't be empty")
+        if version == server.version:
+            raise ValueError(f"Server {server.name!r} is already at version {version}")
+        url = self.catalog.download_url(server.config.server_type, version)
+        check_free_space(
+            server.path, server.CHANGE_VERSION_FREE_SPACE, "changing the server version"
+        )
+        safety = (
+            self._write_backup(server, BackupKind.BEFORE_UPGRADE, progress=progress)
+            if backup
+            else None
+        )
+
+        from_version = server.version
+        marker = server.path / VERSION_CHANGE_MARKER
+        marker.write_text(
+            json.dumps(
+                {
+                    "from_version": from_version,
+                    "to_version": version,
+                    "backup": str(safety.path) if safety else None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        try:
+            server._apply_version_change(url, version)
+            self.save()
+        except BaseException as e:
+            server.config.version = from_version
+            try:
+                self._undo_version_change(server, safety.path if safety else None)
+            except Exception:  # noqa: BLE001 - report the original error
+                logger.exception("Can't roll back the version change of %r", server)
+                e.add_note("Rolling back the version change failed too, see the log")
+            marker.unlink(missing_ok=True)
+            raise
+        server._commit_version_change()
+        marker.unlink(missing_ok=True)
+        logger.info("Changed %r from version %s to %s", server, from_version, version)
+        return safety
+
+    def _undo_version_change(self, server: MinecraftServer, backup: Path | None) -> None:
+        """Bring back the files of a failed/interrupted version change (``config.version`` already reverted)."""
+        if not server.CHANGE_VERSION_ATOMIC and backup is not None and backup.is_file():
+            logger.warning("Restoring %r from %s after a failed version change", server, backup)
+            self._restore(server, backup, None, safety_backup=False)
+        else:
+            server._rollback_version_change()
+            if not server.CHANGE_VERSION_ATOMIC:
+                logger.warning(
+                    "Version change of %r failed without a backup: files written by the "
+                    "installer were left in place",
+                    server,
+                )
+
+    def change_version(
+        self,
+        server: MinecraftServer | str,
+        version: str,
+        *,
+        backup: bool = True,
+        progress: ProgressCallback | None = None,
+    ) -> Backup | None:
+        """Move a stopped server to another version of the same type, keeping world and config. Blocking.
+
+        With ``backup`` (default) a ``before_upgrade`` backup is written first
+        and returned; if it fails nothing is changed. The new files are then
+        installed (:meth:`MinecraftServer.change_version`) and the registry
+        saved. On any failure the server is put back as it was: Vanilla, Paper
+        and Fabric by swapping the old jar back, Forge by restoring the backup
+        (without a backup only ``user_jvm_args.txt`` can be put back).
+        ``config.version`` changes only on success. Downgrades are allowed:
+        Minecraft can't downgrade worlds, so callers should insist on a backup.
+
+        An interruption (crash, power loss) is recovered by
+        :meth:`cleanup_temporary_files`. ``progress`` reports the backup.
+        Raises :class:`ServerRunningError` if the server is not stopped,
+        :class:`ServerBusyError`, :class:`VersionNotFoundError`,
+        :class:`InsufficientDiskSpaceError`, :class:`BackupError`,
+        :class:`DownloadError` or :class:`InstallError`.
+        """
+        server = self._resolve(server)
+        with self._hold(server, "change version", require_stopped=True):
+            return self._change_version(server, version, backup, progress)
+
+    async def change_version_async(
+        self,
+        server: MinecraftServer | str,
+        version: str,
+        *,
+        backup: bool = True,
+        progress: ProgressCallback | None = None,
+    ) -> Backup | None:
+        """:meth:`change_version` in a worker thread. ``progress`` is called from that thread."""
+        server = self._resolve(server)
+        with self._hold(server, "change version", require_stopped=True):
+            return await asyncio.to_thread(self._change_version, server, version, backup, progress)
+
+    def _recover_version_change(self, server: MinecraftServer) -> bool:
+        marker = server.path / VERSION_CHANGE_MARKER
+        if not marker.is_file():
+            return False
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if data.get("to_version") and server.version == data["to_version"]:
+            # The registry was saved: the change completed, only the cleanup was missed.
+            server._commit_version_change()
+        else:
+            logger.warning("Rolling back the interrupted version change of %r", server)
+            backup = data.get("backup")
+            self._undo_version_change(server, Path(backup) if backup else None)
+        marker.unlink(missing_ok=True)
+        return True
 
     # --------------------------------------------------------------- export
 
@@ -707,11 +842,12 @@ class ServerManager:
     # -------------------------------------------------------------- cleanup
 
     def cleanup_temporary_files(self) -> list[Path]:
-        """Remove leftovers of interrupted backups, restores and imports.
+        """Remove leftovers of interrupted backups, restores, imports and version changes.
 
         Call it at startup, after :meth:`load` and before any operation. A
         server folder lost in the middle of a restore swap is recovered from
-        its ``.old`` copy. Returns the removed paths.
+        its ``.old`` copy; an interrupted :meth:`change_version` is rolled back
+        (or just cleaned up if it had completed). Returns the removed paths.
         """
         removed: list[Path] = []
 
@@ -743,6 +879,13 @@ class ServerManager:
                 else:
                     logger.warning("Recovering %s from an interrupted restore", path)
                     old.rename(path)
+        for server in list(self._servers.values()):
+            try:
+                with self._hold(server, "change version"):
+                    if self._recover_version_change(server):
+                        removed.append(server.path / VERSION_CHANGE_MARKER)
+            except Exception:  # noqa: BLE001 - one broken server must not block the others
+                logger.exception("Can't recover the interrupted version change of %r", server)
         if removed:
             logger.info("Removed %d leftover temporary files", len(removed))
         return removed
