@@ -33,6 +33,50 @@ class JavaNotFoundError(MCSCError, FileNotFoundError):
     """The configured Java executable could not be found."""
 
 
+class JavaNotInstalledError(JavaNotFoundError):
+    """The Java runtime a server needs is not installed and can't be installed automatically.
+
+    ``required`` is the Java major version needed.
+    """
+
+    def __init__(self, message: str, *, required: int | None = None) -> None:
+        super().__init__(message)
+        self.required = required
+
+
+class IncompatibleJavaError(MCSCError):
+    """The Java runtime is too old for the server's Minecraft version.
+
+    ``required`` and ``found`` are Java major versions; ``path`` the executable.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        required: int | None = None,
+        found: int | None = None,
+        path: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.required = required
+        self.found = found
+        self.path = path
+
+
+class UnsupportedPlatformError(MCSCError):
+    """No automatic Java download exists for this OS/architecture: set a custom Java path."""
+
+    def __init__(self, message: str, *, os: str | None = None, arch: str | None = None) -> None:
+        super().__init__(message)
+        self.os = os
+        self.arch = arch
+
+
+class InstallCancelledError(MCSCError):
+    """A download or installation was cancelled (e.g. the server was stopped while installing)."""
+
+
 class VersionNotFoundError(MCSCError, LookupError):
     """The requested Minecraft version is not available for the server type."""
 
@@ -47,6 +91,10 @@ class DownloadError(MCSCError):
 
 class InstallError(MCSCError):
     """Server installation failed."""
+
+
+class ServerNotInstalledError(ServerStateError):
+    """The server files haven't been downloaded yet: start the server once to install it."""
 
 
 class ServerBusyError(ServerStateError):

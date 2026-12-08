@@ -6,11 +6,15 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from mcsc.config import ServerType
-from mcsc.download import download_file
-from mcsc.exceptions import InstallError, UnsupportedVersionError
+from mcsc.download import ProgressLog, download_file
+from mcsc.exceptions import InstallCancelledError, InstallError, UnsupportedVersionError
 from mcsc.servers.base import MinecraftServer
 from mcsc.system import NO_WINDOW_FLAGS
 from mcsc.versions import version_key
@@ -43,15 +47,32 @@ class ForgeServer(MinecraftServer):
     def mods_dir(self) -> Path:
         return self.server_dir / "mods"
 
-    def install(self, download_url: str, *, accept_eula: bool = False) -> None:
-        """Download the Forge installer and run it. Blocking (can take minutes)."""
-        logger.info("Installing %r into %s", self, self.path)
+    def _install_files(
+        self,
+        download_url: str,
+        *,
+        cancel: threading.Event | None = None,
+        log: Callable[[str], Any] | None = None,
+    ) -> None:
+        """Download the Forge installer and run it (can take minutes).
+
+        The installer runs with the Java resolved for this start (or the one
+        able to run this version when installing outside :meth:`start`); its
+        output goes to ``log``.
+        """
         self.path.mkdir(parents=True, exist_ok=True)
-        download_file(download_url, self.installer_path)
-        self._run_installer()
+        if self._java_override is None and self.java is not None:
+            self._java_override = self._java_for(self.version, cancel=cancel, log=log)
+        download_file(
+            download_url,
+            self.installer_path,
+            progress=ProgressLog("Downloading the Forge installer", log) if log else None,
+            cancel=cancel,
+        )
+        if log is not None:
+            log("Running the Forge installer…")
+        self._run_installer(log=log, cancel=cancel)
         self._args_file()  # fail now if the installed layout is not supported
-        if accept_eula:
-            self.accept_eula()
 
     # -------------------------------------------------------- version change
 
@@ -65,6 +86,12 @@ class ForgeServer(MinecraftServer):
     @property
     def _saved_jvm_args_path(self) -> Path:
         return self.server_dir / "user_jvm_args.txt.mcsc-bak"
+
+    _change_java: str | None = None
+
+    def _prepare_version_change(self, version: str) -> None:
+        """Make sure a Java able to run the installer of ``version`` is available (may download it)."""
+        self._change_java = self._java_for(version) if self.java is not None else None
 
     def _apply_version_change(self, download_url: str, version: str) -> None:
         """Run the installer of ``version`` over :attr:`server_dir`, keeping ``user_jvm_args.txt``.
@@ -80,6 +107,9 @@ class ForgeServer(MinecraftServer):
         if jvm.is_file():
             shutil.copy2(jvm, saved)
         old_version = self.config.version
+        previous_java = self._java_override
+        if self._change_java is not None:
+            self._java_override = self._change_java
         try:
             download_file(download_url, self.installer_path)
             self._run_installer()
@@ -92,6 +122,9 @@ class ForgeServer(MinecraftServer):
             self.config.version = old_version
             self._rollback_version_change()
             raise
+        finally:
+            self._java_override = previous_java
+            self._change_java = None
 
     def _commit_version_change(self) -> None:
         self._saved_jvm_args_path.unlink(missing_ok=True)
@@ -101,30 +134,55 @@ class ForgeServer(MinecraftServer):
         if self._saved_jvm_args_path.is_file():
             os.replace(self._saved_jvm_args_path, self._jvm_args_path)
 
-    def _run_installer(self) -> None:
-        command = [
-            self.config.java_path,
-            "-jar",
-            self.INSTALLER_NAME,
-            "--installServer",
-            self.INSTALL_DIR,
-        ]
+    def _run_installer(
+        self,
+        *,
+        log: Callable[[str], Any] | None = None,
+        cancel: threading.Event | None = None,
+    ) -> None:
+        """Run the Forge installer into :attr:`server_dir`, forwarding its output to ``log``.
+
+        Terminated by :meth:`stop` while installing (``cancel`` is set then).
+        """
+        java = self.java_executable
+        command = [java, "-jar", self.INSTALLER_NAME, "--installServer", self.INSTALL_DIR]
         try:
-            result = subprocess.run(
+            process = subprocess.Popen(
                 command,
                 cwd=self.path,
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
                 errors="replace",
-                check=False,
                 creationflags=NO_WINDOW_FLAGS,
             )
         except FileNotFoundError as e:
-            raise InstallError(f"Java executable not found: {self.config.java_path!r}") from e
-        if result.returncode != 0:
+            raise InstallError(f"Java executable not found: {java!r}") from e
+        self._installer_process = process
+        tail: deque[str] = deque(maxlen=40)
+        try:
+            if cancel is not None and cancel.is_set():
+                process.terminate()
+            assert process.stdout is not None
+            for raw in process.stdout:
+                line = raw.rstrip("\r\n")
+                tail.append(line)
+                if log is not None and line:
+                    log(line)
+            returncode = process.wait()
+        finally:
+            self._installer_process = None
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
+        if cancel is not None and cancel.is_set():
+            raise InstallCancelledError("Forge installation cancelled")
+        if returncode != 0:
             raise InstallError(
-                f"Forge installer exited with code {result.returncode}:\n"
-                + (result.stdout or "")[-2000:]
+                f"Forge installer exited with code {returncode}:\n" + "\n".join(tail)[-2000:]
             )
 
     def _args_file(self) -> Path:
@@ -147,7 +205,7 @@ class ForgeServer(MinecraftServer):
 
     def build_command(self) -> list[str]:
         ram = self.config.ram_gb
-        command = [self.config.java_path]
+        command = [self.java_executable]
         if (self.server_dir / "user_jvm_args.txt").is_file():
             command.append("@user_jvm_args.txt")
         # After user_jvm_args.txt, so the configured RAM wins.

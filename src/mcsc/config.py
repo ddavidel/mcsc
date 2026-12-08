@@ -30,10 +30,15 @@ class ServerState(StrEnum):
     """Lifecycle state of a server process."""
 
     STOPPED = "stopped"
+    INSTALLING = "installing"
+    """Downloading Java and/or installing the server files before the first start."""
     STARTING = "starting"
     RUNNING = "running"
     STOPPING = "stopping"
 
+
+JAVA_AUTO = "auto"
+"""``ServerConfig.java_path`` value: use a Java runtime downloaded and managed by mcsc."""
 
 # Legacy keys (minecraft-server-creator servers.json) -> ServerConfig fields
 _LEGACY_KEYS = {
@@ -50,6 +55,12 @@ class ServerConfig:
 
     ``path`` is the server's root folder. It is assigned by
     :class:`mcsc.ServerManager` when the server is created.
+
+    ``java_path`` is :data:`JAVA_AUTO` (a runtime managed by
+    :class:`mcsc.JavaManager`, matching the Minecraft version), ``"java"``
+    (the one on ``PATH``) or the path of a ``java`` executable.
+    ``installed`` is ``False`` until the server files have been downloaded
+    (it happens on the first :meth:`~mcsc.MinecraftServer.start`).
     """
 
     name: str
@@ -58,10 +69,11 @@ class ServerConfig:
     ram_gb: int = 2
     port: int = 25565
     address: str | None = None
-    java_path: str = "java"
+    java_path: str = JAVA_AUTO
     jvm_args: list[str] = field(default_factory=list)
     id: str = field(default_factory=lambda: str(uuid4()))
     path: Path | None = None
+    installed: bool = True
 
     def __post_init__(self) -> None:
         self.server_type = ServerType(self.server_type)
@@ -71,6 +83,9 @@ class ServerConfig:
             self.path = Path(self.path)
         if self.address in ("", "default"):
             self.address = None
+        if not self.java_path:
+            self.java_path = JAVA_AUTO
+        self.installed = bool(self.installed)
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-serializable representation."""
