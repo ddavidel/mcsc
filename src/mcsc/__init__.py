@@ -21,6 +21,7 @@ Quick start::
 
 import logging
 
+from mcsc.addons import Addon, AddonKind, read_metadata
 from mcsc.backup import (
     DEFAULT_EXCLUDE,
     FORMAT_VERSION,
@@ -41,6 +42,10 @@ from mcsc.events import (
     ServerInstalled,
 )
 from mcsc.exceptions import (
+    AddonError,
+    AddonExistsError,
+    AddonNotFoundError,
+    AddonsNotSupportedError,
     BackupError,
     DownloadError,
     EulaNotAcceptedError,
@@ -49,6 +54,7 @@ from mcsc.exceptions import (
     InstallCancelledError,
     InstallError,
     InsufficientDiskSpaceError,
+    InvalidAddonError,
     InvalidArchiveError,
     InvalidServerFolderError,
     JavaNotFoundError,
@@ -98,6 +104,12 @@ __all__ = [
     "FORMAT_VERSION",
     "JAVA_AUTO",
     "LOG_PREFIX",
+    "Addon",
+    "AddonError",
+    "AddonExistsError",
+    "AddonKind",
+    "AddonNotFoundError",
+    "AddonsNotSupportedError",
     "ArchiveInfo",
     "Backup",
     "BackupError",
@@ -113,6 +125,7 @@ __all__ = [
     "InstallCancelledError",
     "InstallError",
     "InsufficientDiskSpaceError",
+    "InvalidAddonError",
     "InvalidArchiveError",
     "InvalidServerFolderError",
     "JavaExitDiagnosis",
@@ -154,6 +167,7 @@ __all__ = [
     "extract_archive",
     "probe_java",
     "read_manifest",
+    "read_metadata",
     "required_java",
     "server_from_config",
     "suggested_ram_gb",

@@ -107,6 +107,42 @@ data = server.read_config("spigot.yml")
 server.write_config("spigot.yml", data)
 ```
 
+### Mods and plugins
+
+Forge and Fabric servers load mods from their `mods` folder (`server/mods` for Forge), Paper
+servers load plugins from `plugins`. mcsc calls both *addons*.
+
+```python
+from mcsc import AddonExistsError, AddonKind
+
+server.addon_kind                 # AddonKind.MOD, AddonKind.PLUGIN or None (Vanilla)
+server.supports_addons            # False for Vanilla
+server.addons_dir                 # e.g. <path>/mods (may not exist before the first start)
+
+for addon in server.list_addons():          # [] if the folder doesn't exist yet
+    print(addon.filename, addon.size, addon.modified, addon.name, addon.version)
+
+try:
+    server.add_addon("Downloads/sodium-fabric-0.6.0.jar")
+except AddonExistsError:
+    server.add_addon("Downloads/sodium-fabric-0.6.0.jar", overwrite=True)
+server.remove_addon("sodium-fabric-0.6.0.jar")
+```
+
+- Only the `.jar` files directly inside the folder are addons: subfolders (plugin data,
+  configs) and other files (`.jar.disabled`, ...) are never listed nor touched.
+  `remove_addon` deletes only the `.jar`, not the plugin's data folder.
+- **Stopped servers only**: `add_addon` / `remove_addon` raise `ServerRunningError` unless the
+  server is stopped and `ServerBusyError` while an operation runs. Changes take effect on the
+  next start.
+- **Validation**: files that aren't `.jar` zip archives and names with folders or `..` raise
+  `InvalidAddonError`; `AddonNotFoundError` for a missing file; Vanilla servers raise
+  `AddonsNotSupportedError`. All are `AddonError`s.
+- **Safe writes**: the jar is copied to `<name>.partial` and renamed when complete; the folder is
+  created if missing.
+- `name` / `version` come from `fabric.mod.json`, `META-INF/mods.toml` or
+  `plugin.yml`/`paper-plugin.yml` (`None` if missing or unreadable).
+
 ### Backups, export and import
 
 Backups are `.zip` archives stored in `backups_dir/<server id>/` (default: `backups` next to
@@ -224,31 +260,3 @@ The library logs on the `mcsc` logger and installs no handlers. Configure it fro
 import logging
 logging.getLogger("mcsc").setLevel(logging.INFO)
 ```
-
-## Migrating from minecraft-server-creator
-
-| Old (`mcsc.modules...`) | New |
-|---|---|
-| `servers.models.MinecraftServer` | `mcsc.MinecraftServer` |
-| `servers.java.JavaServer` | `mcsc.VanillaServer` |
-| `servers.utils.TYPE_TO_CLASS` | `mcsc.servers.SERVER_CLASSES` / `server_from_config` |
-| `server_list`, `global_settings`, `get_server_list()` | `ServerManager` instance |
-| `servers.utils.load_servers()` | `ServerManager(SERVER_DIR, SERVERS_JSON_PATH).load()` |
-| `servers.utils.create_server(settings)` | `manager.create(...)` / `await manager.create_async(...)` |
-| `get_server_by_uuid(uuid)` | `manager.get(id)` / `manager.find(id)` |
-| `full_stop()` | `await manager.stop_all()` |
-| `server.delete(delete_dir)` | `manager.delete(server, delete_files=...)` |
-| `server.save()` | `manager.save()` after editing `server.config` |
-| `server.settings["dedicated_ram"]`, `["jar_type"]`, `["uuid"]`, `["folder_path"]` | `server.config.ram_gb`, `.server_type`, `.id`, `.path` |
-| `server.running` / `starting` / `stopping`, `status` | `server.state` (`ServerState`), `server.is_active` |
-| `server.log = ui.log` | `server.add_output_listener(lambda s, line: log.push(line))`; history in `server.output` |
-| `server.console_writer(cmd)` | `await server.send_command(cmd)` |
-| `await server.start()` (returned at exit) | `await server.start()` (returns at spawn) + `await server.wait()` |
-| `server.monitor.ram_usage` | `server.monitor.usage.ram_mb` (also `cpu_percent`, `disk_read_mb`, `disk_write_mb`) |
-| `load_server_properties()` / `save_server_properties(editor)` | `read_properties()` / `write_properties(dict)` |
-| `PaperServer.load_yml` / `save_yml(filename, editor)` | `read_config(name)` / `write_config(name, data)` |
-| `modules.utils.JarUrl`, `load_*_versions()` | `VersionCatalog` (`versions`, `latest`, `download_url`) |
-| `get_system_total_ram`, `get_suggested_ram` | `mcsc.total_ram_gb`, `mcsc.suggested_ram_gb` |
-| `modules.classes.ProcessMonitor` | `mcsc.ProcessMonitor` |
-
-Telemetry (`server_start`, `server_stop`, ...) moves to the app: send it from a state listener.
