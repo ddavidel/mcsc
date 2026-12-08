@@ -132,7 +132,7 @@ def test_archive_round_trip(server, tmp_path):
         "ram_gb": 2,
         "port": 25565,
         "jvm_args": [],
-        "java_path": "java",
+        "java_path": "auto",
     }
     with zipfile.ZipFile(dest) as archive:
         names = set(archive.namelist())
@@ -513,7 +513,7 @@ def test_import_unknown_java_falls_back(manager, server, tmp_path):
     server.config.java_path = str(tmp_path / "no" / "java.exe")
     export = tmp_path / "e.zip"
     manager.export(server, export)
-    assert manager.import_archive(export).config.java_path == "java"
+    assert manager.import_archive(export).config.java_path == "auto"
 
 
 def test_import_forge_eula_path(tmp_path, catalog):

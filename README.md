@@ -3,7 +3,8 @@
 Python library to create, run and manage Minecraft servers (Vanilla, Paper, Forge 1.17+, Fabric).
 It is the server-management core of [Minecraft Server Creator](https://github.com/ddavidel/minecraft-server-creator)
 
-Requires Python 3.12+ and Java on the machine that runs the servers.
+Requires Python 3.12+. Java is downloaded automatically (Eclipse Temurin from Adoptium) in the
+version each Minecraft version needs; an installed Java can be used instead.
 
 ## Install
 
@@ -26,7 +27,7 @@ from mcsc import ServerManager, ServerType
 manager = ServerManager("data/servers")   # registry: data/servers/servers.json
 manager.load()
 
-server = manager.create(
+server = manager.create(          # instant: nothing is downloaded yet
     "Survival", "1.21.4", ServerType.PAPER,
     accept_eula=True, ram_gb=4,
 )
@@ -35,7 +36,8 @@ async def main():
     server.add_output_listener(lambda srv, line: print(line))
     server.add_state_listener(lambda srv, old, new: print(f"{old} -> {new}"))
 
-    await server.start()          # returns once the process is spawned
+    await server.start()          # first start: downloads Java + server files (INSTALLING),
+                                  # then returns once the process is spawned
     await server.send_command("say hello")
     await server.stop()           # "stop", then kill after the timeout
 
@@ -46,8 +48,10 @@ asyncio.run(main())
 
 | Module | What it does |
 |---|---|
-| `ServerManager` | Registry of servers: `load`, `save`, `create` / `create_async`, `register`, `get`, `find`, `delete`, `stop_all`; backups, restore, export and import (see below) |
-| `MinecraftServer` (`VanillaServer`, `PaperServer`, `ForgeServer`, `FabricServer`) | One server: `install`, `start`, `stop`, `kill`, `restart`, `wait`, `send_command`, `state`, `output`, `monitor`, config files |
+| `ServerManager` | Registry of servers: `load`, `save`, `create` / `create_async`, `register`, `get`, `find`, `delete`, `stop_all`; backups, restore, export and import (see below); `java` (the `JavaManager`) |
+| `MinecraftServer` (`VanillaServer`, `PaperServer`, `ForgeServer`, `FabricServer`) | One server: `start`, `stop`, `kill`, `restart`, `wait`, `send_command`, `state`, `installed`, `output`, `monitor`, `java_runtime`, `exit_diagnosis`, config files, listeners |
+| `JavaManager` | Java runtimes downloaded on demand and shared by all servers (see [Java](#java)) |
+| `mcsc.events` | `ServerInstalled`, `JavaSwitchedToAuto`, `JavaExitDiagnosis`, `JavaInstallFinished` |
 | `ServerConfig` | Persistent settings (dataclass); `to_dict` / `from_dict` (also reads the legacy `servers.json`) |
 | `ServerType`, `ServerState` | Enums. `ServerType` values match the legacy `jar_type` |
 | `VersionCatalog` | Available versions and download URLs per server type |
@@ -63,6 +67,28 @@ asyncio.run(main())
 `STOPPED -> STARTING -> RUNNING -> STOPPING -> STOPPED`. `RUNNING` is reached when the
 server prints its `Done (...)!` line. `start()` refuses to run until the EULA is accepted
 (`EulaNotAcceptedError`).
+
+`create()` only registers the server (`installed=False`, `eula.txt` written if accepted): it
+checks that the version exists but downloads nothing. The **first `start()`** installs it in
+the `INSTALLING` state (`STOPPED -> INSTALLING -> STARTING`): Java if needed, then the server
+jar (Forge: the installer, whose output is shown). Progress goes to the console (output
+listeners and `server.output`) as lines starting with `[MCSC]`, at most one every 10% or 2 s:
+
+```
+[MCSC] Downloading Java 21 (Temurin 21.0.5+11)… 40% (21/52 MB)
+[MCSC] Installing Paper 1.21.4…
+[MCSC] Downloading paper-1.21.4.jar… 100% (48/48 MB)
+[MCSC] Installation complete
+```
+
+- `stop()` while installing cancels the downloads/installer, removes partial files and leaves
+  the server not installed; `start()` then raises `InstallCancelledError` (a wanted stop).
+- A failed installation (network, checksum, disk full, Forge installer) is written to the
+  console, raised by `start()` and the server stays not installed: the next start retries
+  (installation files are rewritten, files added by the user are left alone).
+- Until installed, `backup`, `export` and `change_version` raise `ServerNotInstalledError`.
+- `create(..., install=True)` keeps the old behaviour: blocking download and install.
+- `server.add_event_listener(...)` gets a `ServerInstalled(success, duration_s, ...)` event.
 
 Forge servers are launched with Java directly using the installer's argument files
 (the same thing `run.bat`/`run.sh` do), so they work on every OS and `ram_gb` is always applied.
@@ -123,7 +149,8 @@ manager.import_folder("C:/old-server", found.server_type, found.version, name="O
   raise `UnsupportedArchiveVersionError`; restoring a backup of another server type raises
   `IncompatibleBackupError`.
 - **Import**: new id and folder, never overwrites a server. The EULA is set to `accept_eula`
-  regardless of the archive. A `java_path` that doesn't exist on this machine becomes `java`.
+  regardless of the archive. A `java_path` that doesn't exist on this machine becomes `auto`.
+  Imported servers are installed.
 - `progress=(done, total)` callbacks are called from the worker thread.
 
 ### Changing version
@@ -146,9 +173,48 @@ await manager.change_version_async(server, "1.21.5", backup=False)
   `user_jvm_args.txt` is put back).
 - **Interruptions**: a `.mcsc-upgrade` marker sits in the server folder while the change
   runs; `cleanup_temporary_files()` rolls back (or completes) an interrupted change.
+- Forge: the installer runs with a Java able to run the target version (downloaded before the
+  backup if needed). Other types get the right Java on their next start.
 - Downgrades are allowed, but Minecraft can't downgrade worlds: always keep the backup.
 - Same rules as backups: stopped servers only (`ServerRunningError`), busy lock
   (`server.operation == "change version"`, `ServerBusyError`).
+
+### Java
+
+`ServerConfig.java_path` is `"auto"` (default for new servers), `"java"` (the one on `PATH`) or
+the path of a `java` executable.
+
+- **`auto`**: on every start the Java major version required by the Minecraft version is looked
+  up (`javaVersion.majorVersion` of the Mojang version manifest, cached in
+  `java_dir/requirements.json`; offline or unknown versions use a fallback table:
+  `< 1.17 -> 8`, `1.17 -> 16`, `1.18 - 1.20.4 -> 17`, `1.20.5 - 1.21.x -> 21`, `>= 26.1 -> 25`).
+  The runtime is taken from `java_dir` (default `servers_dir/../java`, override with
+  `ServerManager(..., java_dir=...)`), or downloaded there: the oldest Temurin JRE release
+  `>= required` for this OS/architecture (Java 8 exactly), SHA-256 verified, extracted with path
+  checks into `temurin-<version>.part` and renamed when complete. Runtimes are shared by every
+  server, downloaded once even when two servers need them at the same time, and **never
+  removed** automatically (not even when servers are deleted).
+- **Other values** are checked on every start (`probe_java`, cached per executable and mtime).
+  A Java that works is kept. A missing Java or one older than required moves the server to
+  `auto` (config saved, a line in the console, a `JavaSwitchedToAuto` event) before launching.
+  A newer Java for a Java 8 server only prints a warning.
+- If a server dies at startup with `UnsupportedClassVersionError` the required Java is read
+  from the error (`diagnose_java_error`), kept in `server.exit_diagnosis` and sent as a
+  `JavaExitDiagnosis` event; a server that wasn't `auto` is moved to `auto` and restarted
+  **once**.
+- On systems without Temurin builds (`UnsupportedPlatformError`) the configured Java is never
+  replaced: `start()` raises `JavaNotFoundError` / `IncompatibleJavaError` (with `required`,
+  `found`, `path`). A Java that can't be downloaded raises `JavaNotInstalledError` (`required`).
+- `server.java_runtime` is the `JavaRuntime` used by the last start; `server.java_executable`
+  its executable.
+- `manager.java.add_install_listener(...)` gets a `JavaInstallFinished` event (major, os, arch,
+  success, duration) after every download, for telemetry.
+
+```python
+manager.java.installed()                     # [JavaRuntime(major=21, ...)]
+manager.java.requirement("1.20.6-50.1.39")   # JavaRequirement(minecraft_version="1.20.6", major=21, ...)
+probe_java("java")                           # JavaRuntime of the Java on PATH, or None
+```
 
 ### Logging
 

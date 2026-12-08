@@ -7,11 +7,12 @@ Quick start::
 
     manager = ServerManager("servers")
     manager.load()
+    # Instant: files and Java are downloaded on the first start.
     server = manager.create("My server", "1.21.4", ServerType.PAPER, accept_eula=True)
 
     async def main():
         server.add_output_listener(lambda srv, line: print(line))
-        await server.start()
+        await server.start()      # installs (INSTALLING), then starts
         ...
         await server.stop()
 
@@ -30,31 +31,54 @@ from mcsc.backup import (
     extract_archive,
     read_manifest,
 )
-from mcsc.config import ServerConfig, ServerState, ServerType
+from mcsc.config import JAVA_AUTO, ServerConfig, ServerState, ServerType
+from mcsc.events import (
+    JavaExitDiagnosis,
+    JavaInstallFinished,
+    JavaSwitchedToAuto,
+    JavaSwitchReason,
+    ServerEvent,
+    ServerInstalled,
+)
 from mcsc.exceptions import (
     BackupError,
     DownloadError,
     EulaNotAcceptedError,
     IncompatibleBackupError,
+    IncompatibleJavaError,
+    InstallCancelledError,
     InstallError,
     InsufficientDiskSpaceError,
     InvalidArchiveError,
     InvalidServerFolderError,
     JavaNotFoundError,
+    JavaNotInstalledError,
     MCSCError,
     ServerBusyError,
     ServerNotFoundError,
+    ServerNotInstalledError,
     ServerNotRunningError,
     ServerRunningError,
     ServerStateError,
     UnsupportedArchiveVersionError,
+    UnsupportedPlatformError,
     UnsupportedVersionError,
     VersionNotFoundError,
 )
 from mcsc.folders import DetectedServer, detect_server_folder
+from mcsc.java import (
+    JavaManager,
+    JavaRequirement,
+    JavaRequirements,
+    JavaRuntime,
+    diagnose_java_error,
+    probe_java,
+    required_java,
+)
 from mcsc.manager import ArchiveInfo, ServerManager
 from mcsc.monitor import ProcessMonitor, ResourceUsage
 from mcsc.servers import (
+    LOG_PREFIX,
     FabricServer,
     ForgeServer,
     MinecraftServer,
@@ -72,6 +96,8 @@ __version__ = "0.3.1"
 __all__ = [
     "DEFAULT_EXCLUDE",
     "FORMAT_VERSION",
+    "JAVA_AUTO",
+    "LOG_PREFIX",
     "ArchiveInfo",
     "Backup",
     "BackupError",
@@ -83,11 +109,22 @@ __all__ = [
     "FabricServer",
     "ForgeServer",
     "IncompatibleBackupError",
+    "IncompatibleJavaError",
+    "InstallCancelledError",
     "InstallError",
     "InsufficientDiskSpaceError",
     "InvalidArchiveError",
     "InvalidServerFolderError",
+    "JavaExitDiagnosis",
+    "JavaInstallFinished",
+    "JavaManager",
     "JavaNotFoundError",
+    "JavaNotInstalledError",
+    "JavaRequirement",
+    "JavaRequirements",
+    "JavaRuntime",
+    "JavaSwitchReason",
+    "JavaSwitchedToAuto",
     "MCSCError",
     "MinecraftServer",
     "PaperServer",
@@ -95,22 +132,29 @@ __all__ = [
     "ResourceUsage",
     "ServerBusyError",
     "ServerConfig",
+    "ServerEvent",
+    "ServerInstalled",
     "ServerManager",
     "ServerNotFoundError",
+    "ServerNotInstalledError",
     "ServerNotRunningError",
     "ServerRunningError",
     "ServerState",
     "ServerStateError",
     "ServerType",
     "UnsupportedArchiveVersionError",
+    "UnsupportedPlatformError",
     "UnsupportedVersionError",
     "VanillaServer",
     "VersionCatalog",
     "VersionNotFoundError",
     "create_archive",
     "detect_server_folder",
+    "diagnose_java_error",
     "extract_archive",
+    "probe_java",
     "read_manifest",
+    "required_java",
     "server_from_config",
     "suggested_ram_gb",
     "total_ram_gb",

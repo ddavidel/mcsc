@@ -7,23 +7,44 @@ import inspect
 import logging
 import os
 import re
+import subprocess
+import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
-from mcsc.config import ServerConfig, ServerState, ServerType
-from mcsc.download import download_file
+from mcsc.config import JAVA_AUTO, ServerConfig, ServerState, ServerType
+from mcsc.download import ProgressLog, download_file
+from mcsc.events import (
+    JavaExitDiagnosis,
+    JavaSwitchedToAuto,
+    JavaSwitchReason,
+    ServerEvent,
+    ServerInstalled,
+)
 from mcsc.exceptions import (
+    DownloadError,
     EulaNotAcceptedError,
+    IncompatibleJavaError,
+    InstallCancelledError,
     JavaNotFoundError,
+    JavaNotInstalledError,
     ServerBusyError,
+    ServerNotInstalledError,
     ServerNotRunningError,
     ServerRunningError,
+    UnsupportedPlatformError,
 )
 from mcsc.files import read_config_file, write_config_file
+from mcsc.java import JavaRuntime, diagnose_java_error, java_satisfies, probe_java
 from mcsc.monitor import ProcessMonitor
 from mcsc.system import NO_WINDOW_FLAGS
+
+if TYPE_CHECKING:
+    from mcsc.java import JavaManager
+    from mcsc.versions import VersionCatalog
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +53,12 @@ OutputListener = Callable[["MinecraftServer", str], Any]
 
 StateListener = Callable[["MinecraftServer", ServerState, ServerState], Any]
 """``(server, old_state, new_state)``; may be sync or async."""
+
+EventListener = Callable[["MinecraftServer", ServerEvent], Any]
+"""``(server, event)``; may be sync or async. See :mod:`mcsc.events`."""
+
+LOG_PREFIX = "[MCSC]"
+"""Prefix of the console lines written by mcsc itself (installation progress, Java changes)."""
 
 # Printed by Vanilla, Paper, Forge and Fabric once the world is loaded.
 READY_PATTERN = re.compile(r"Done \([\d.,]+s\)!")
@@ -42,14 +69,26 @@ _STREAM_LIMIT = 1024 * 1024  # max console line length
 class MinecraftServer:
     """A Minecraft server living in its own folder.
 
-    Lifecycle: :meth:`install` once, then :meth:`start` / :meth:`stop` as
-    needed. :meth:`start` returns as soon as the process is spawned; use
-    :meth:`wait` to wait for it to exit. The state goes
-    ``STOPPED -> STARTING -> RUNNING -> STOPPING -> STOPPED``; ``RUNNING`` is
-    reached when the server prints its "Done" line.
+    Lifecycle: :meth:`start` / :meth:`stop` as needed. :meth:`start` returns
+    as soon as the process is spawned; use :meth:`wait` to wait for it to
+    exit. The state goes ``STOPPED -> STARTING -> RUNNING -> STOPPING ->
+    STOPPED``; ``RUNNING`` is reached when the server prints its "Done" line.
+
+    A server that is not installed yet (``config.installed`` is ``False``)
+    downloads its files on start, in the ``INSTALLING`` state
+    (``STOPPED -> INSTALLING -> STARTING``). With a ``java`` manager, the Java
+    runtime is resolved on every start (and downloaded if needed, also in
+    ``INSTALLING``: an installed server goes ``STARTING -> INSTALLING ->
+    STARTING`` then). Progress is written to the console as lines starting
+    with :data:`LOG_PREFIX`.
 
     Console output is kept in :attr:`output` (last ``output_buffer`` lines)
     and pushed to output listeners.
+
+    ``java``, ``catalog`` and ``on_config_changed`` (called, possibly from a
+    worker thread, when mcsc changes the config: ``installed``, ``java_path``)
+    are provided by :class:`mcsc.ServerManager`. Without ``java`` the
+    configured ``java_path`` is used as is (``"auto"`` means ``"java"``).
     """
 
     server_type: ClassVar[ServerType]
@@ -57,10 +96,21 @@ class MinecraftServer:
     CONFIG_FILES: ClassVar[tuple[str, ...]] = ("server.properties",)
     STOP_COMMAND: ClassVar[str] = "stop"
 
-    def __init__(self, config: ServerConfig, *, output_buffer: int = 300) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        output_buffer: int = 300,
+        java: JavaManager | None = None,
+        catalog: VersionCatalog | None = None,
+        on_config_changed: Callable[[], Any] | None = None,
+    ) -> None:
         if config.path is None:
             raise ValueError("ServerConfig.path must be set")
         self.config = config
+        self.java = java
+        self.catalog = catalog
+        self._on_config_changed = on_config_changed
         self.output: deque[str] = deque(maxlen=output_buffer)
         self.monitor = ProcessMonitor()
         self._state = ServerState.STOPPED
@@ -71,6 +121,14 @@ class MinecraftServer:
         self._operation: str | None = None
         self._output_listeners: list[OutputListener] = []
         self._state_listeners: list[StateListener] = []
+        self._event_listeners: list[EventListener] = []
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._cancel: threading.Event | None = None
+        self._installer_process: subprocess.Popen[str] | None = None
+        self._java_runtime: JavaRuntime | None = None
+        self._java_override: str | None = None
+        self._java_retried = False
+        self._exit_diagnosis: JavaExitDiagnosis | None = None
 
     def __repr__(self) -> str:
         return (
@@ -120,8 +178,32 @@ class MinecraftServer:
 
     @property
     def is_active(self) -> bool:
-        """True while a server process exists (any state but ``STOPPED``)."""
+        """True while the server is installing or a server process exists (any state but ``STOPPED``)."""
         return self._state is not ServerState.STOPPED
+
+    @property
+    def installed(self) -> bool:
+        """The server files are in place (``False`` until the first start of a new server)."""
+        return self.config.installed
+
+    @property
+    def java_executable(self) -> str:
+        """Java used to run the server: the runtime resolved by the last start, else ``java_path``."""
+        if self._java_override:
+            return self._java_override
+        if self.config.java_path == JAVA_AUTO:
+            return "java"
+        return self.config.java_path
+
+    @property
+    def java_runtime(self) -> JavaRuntime | None:
+        """Java runtime resolved by the last start (``None`` before, or without a Java manager)."""
+        return self._java_runtime
+
+    @property
+    def exit_diagnosis(self) -> JavaExitDiagnosis | None:
+        """Why the last run died at startup, if it was a Java version problem (reset on :meth:`start`)."""
+        return self._exit_diagnosis
 
     @property
     def operation(self) -> str | None:
@@ -163,6 +245,13 @@ class MinecraftServer:
     def remove_state_listener(self, listener: StateListener) -> None:
         self._state_listeners.remove(listener)
 
+    def add_event_listener(self, listener: EventListener) -> None:
+        """Get :mod:`mcsc.events` (installation finished, Java switched to auto, Java diagnosis)."""
+        self._event_listeners.append(listener)
+
+    def remove_event_listener(self, listener: EventListener) -> None:
+        self._event_listeners.remove(listener)
+
     def _notify(self, listeners: list[Callable[..., Any]], *args: Any) -> None:
         for listener in list(listeners):
             try:
@@ -177,6 +266,44 @@ class MinecraftServer:
         if old is not state:
             logger.info("Server %s: %s -> %s", self.id, old, state)
             self._notify(self._state_listeners, old, state)
+
+    def _call_in_loop(self, func: Callable[..., Any], *args: Any) -> None:
+        """Run ``func`` on the event loop of the last start (listeners expect it), from any thread."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            func(*args)
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            func(*args)
+        else:
+            loop.call_soon_threadsafe(func, *args)
+
+    def _log(self, message: str) -> None:
+        line = f"{LOG_PREFIX} {message}"
+        self.output.append(line)
+        self._notify(self._output_listeners, line)
+
+    def _console(self, message: str) -> None:
+        """Write an mcsc line to the console (thread-safe)."""
+        logger.info("Server %s: %s", self.id, message)
+        if self._loop is None:
+            return  # not started from an event loop: nobody is reading the console
+        self._call_in_loop(self._log, message)
+
+    def _emit_event(self, event: ServerEvent) -> None:
+        self._call_in_loop(self._notify, self._event_listeners, event)
+
+    def _config_changed(self) -> None:
+        if self._on_config_changed is None:
+            return
+        try:
+            self._on_config_changed()
+        except Exception:  # noqa: BLE001 - the server can go on, the change is in memory
+            logger.exception("Can't save the config of server %s", self.id)
 
     # ---------------------------------------------------------- installation
 
@@ -198,15 +325,69 @@ class MinecraftServer:
         self.eula_path.write_text("eula=true\n", encoding="utf-8")
 
     def install(self, download_url: str, *, accept_eula: bool = False) -> None:
-        """Download and set up the server files. Blocking.
+        """Download and set up the server files now. Blocking.
 
-        Prefer :meth:`mcsc.ServerManager.create`, which also registers the server.
+        Sets ``config.installed``. Usually not needed: :meth:`start` installs
+        a server created by :meth:`mcsc.ServerManager.create` on its first run.
         """
         logger.info("Installing %r into %s", self, self.path)
-        self.server_dir.mkdir(parents=True, exist_ok=True)
-        download_file(download_url, self.jar_path)
+        self._install_files(download_url)
+        self.config.installed = True
         if accept_eula:
             self.accept_eula()
+
+    def _install_files(
+        self,
+        download_url: str,
+        *,
+        cancel: threading.Event | None = None,
+        log: Callable[[str], Any] | None = None,
+    ) -> None:
+        """Download the server files (overwriting earlier ones; other files are left alone)."""
+        self.server_dir.mkdir(parents=True, exist_ok=True)
+        name = download_url.rsplit("/", 1)[-1] or self.jar_path.name
+        download_file(
+            download_url,
+            self.jar_path,
+            progress=ProgressLog(f"Downloading {name}", log) if log else None,
+            cancel=cancel,
+        )
+
+    def _java_for(
+        self,
+        version: str,
+        *,
+        cancel: threading.Event | None = None,
+        log: Callable[[str], Any] | None = None,
+    ) -> str:
+        """Java executable able to run ``version`` (configured one if compatible, else managed). Blocking.
+
+        Doesn't change the config: used by installers (e.g. Forge on version change).
+        """
+        if self.java is None:
+            return self.java_executable
+        required = self.java.requirement(version, self.config.server_type).major
+        if self.config.java_path != JAVA_AUTO:
+            runtime = probe_java(self.config.java_path)
+            if runtime is not None and java_satisfies(runtime.major, required):
+                return str(runtime.path)
+        return str(self._ensure_java(required, cancel=cancel, log=log).path)
+
+    def _ensure_java(
+        self,
+        required: int,
+        *,
+        cancel: threading.Event | None = None,
+        log: Callable[[str], Any] | None = None,
+    ) -> JavaRuntime:
+        """Managed runtime for Java ``required``, downloaded if missing (:class:`JavaNotInstalledError` if it can't be)."""
+        assert self.java is not None
+        try:
+            return self.java.ensure(required, cancel=cancel, log=log)
+        except DownloadError as e:
+            raise JavaNotInstalledError(
+                f"Java {required} is needed and couldn't be downloaded: {e}", required=required
+            ) from e
 
     # -------------------------------------------------------- version change
 
@@ -228,6 +409,9 @@ class MinecraftServer:
     def _old_jar_path(self) -> Path:
         return self.jar_path.with_name(self.jar_path.name + ".old")
 
+    def _prepare_version_change(self, version: str) -> None:
+        """Get what :meth:`_apply_version_change` needs before anything is changed (e.g. Java)."""
+
     def change_version(self, download_url: str, version: str) -> None:
         """Replace the server files with those of ``version``, keeping world and config. Blocking.
 
@@ -239,6 +423,7 @@ class MinecraftServer:
         Prefer :meth:`mcsc.ServerManager.change_version`, which also backs up,
         holds the busy lock, saves the registry and survives interruptions.
         """
+        self._prepare_version_change(version)
         self._apply_version_change(download_url, version)
         self._commit_version_change()
 
@@ -282,7 +467,7 @@ class MinecraftServer:
         """Command line that launches the server."""
         ram = self.config.ram_gb
         return [
-            self.config.java_path,
+            self.java_executable,
             f"-Xmx{ram}G",
             f"-Xms{ram}G",
             *self.config.jvm_args,
@@ -292,32 +477,66 @@ class MinecraftServer:
         ]
 
     async def start(self) -> None:
-        """Spawn the server process and return immediately."""
+        """Install the server if needed, resolve Java, spawn the process and return.
+
+        Returns once the process is spawned. The installation (first start)
+        and Java downloads run in a worker thread, in the ``INSTALLING``
+        state; :meth:`stop` cancels them (:class:`InstallCancelledError` is
+        then raised here). If they fail the server goes back to ``STOPPED``
+        (still not installed: the next start retries) and the error is raised.
+
+        Raises :class:`ServerBusyError`, :class:`ServerRunningError`,
+        :class:`EulaNotAcceptedError`, :class:`JavaNotFoundError`,
+        :class:`IncompatibleJavaError`, :class:`UnsupportedPlatformError`,
+        :class:`DownloadError`, :class:`InstallError`,
+        :class:`InsufficientDiskSpaceError` or :class:`InstallCancelledError`.
+        """
         self._check_not_busy()
         if self.is_active:
             raise ServerRunningError(f"Server {self.name!r} is already {self.state}")
         if not self.eula_accepted:
             raise EulaNotAcceptedError(f"EULA not accepted for server {self.name!r}")
-
-        command = self.build_command()
         self.output.clear()
+        self._exit_diagnosis = None
+        self._java_retried = False
+        await self._launch()
+
+    async def _launch(self) -> None:
+        self._loop = asyncio.get_running_loop()
         self._returncode = None
         self._exited = asyncio.Event()
-        self._set_state(ServerState.STARTING)
-        logger.info("Starting %r: %s", self, command)
+        self._java_override = None
+        self._java_runtime = None
+        needs_install = not self.config.installed
+        self._set_state(ServerState.INSTALLING if needs_install else ServerState.STARTING)
         try:
-            self._process = await asyncio.create_subprocess_exec(
-                *command,
-                cwd=self.server_dir,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                limit=_STREAM_LIMIT,
-                creationflags=NO_WINDOW_FLAGS,
-            )
-        except FileNotFoundError as e:
-            self._finish(None)
-            raise JavaNotFoundError(f"Java executable not found: {command[0]!r}") from e
+            if needs_install or self.java is not None:
+                cancel = self._cancel = threading.Event()
+                try:
+                    await asyncio.to_thread(self._prepare, cancel)
+                except asyncio.CancelledError:
+                    cancel.set()
+                    raise
+                finally:
+                    self._cancel = None
+                if cancel.is_set():
+                    raise InstallCancelledError(f"Start of server {self.name!r} cancelled")
+
+            command = self.build_command()
+            self._set_state(ServerState.STARTING)
+            logger.info("Starting %r: %s", self, command)
+            try:
+                self._process = await asyncio.create_subprocess_exec(
+                    *command,
+                    cwd=self.server_dir,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    limit=_STREAM_LIMIT,
+                    creationflags=NO_WINDOW_FLAGS,
+                )
+            except FileNotFoundError as e:
+                raise JavaNotFoundError(f"Java executable not found: {command[0]!r}") from e
         except BaseException:
             self._finish(None)
             raise
@@ -328,6 +547,158 @@ class MinecraftServer:
             asyncio.create_task(self.monitor.run(self._process.pid)),
             asyncio.create_task(self._watch(self._process, reader)),
         ]
+
+    # ---------------------------------------------------- first-start setup
+
+    def _prepare(self, cancel: threading.Event) -> None:
+        """Resolve Java and install the server files. Runs in a worker thread."""
+        install = not self.config.installed
+        started = time.monotonic()
+        try:
+            if self.java is not None:
+                self._prepare_java(cancel)
+            if install:
+                self._install_on_first_start(cancel)
+        except BaseException as e:
+            error: BaseException = e
+            if cancel.is_set() and not isinstance(e, InstallCancelledError):
+                error = InstallCancelledError(f"Start of server {self.name!r} cancelled")
+                error.__cause__ = e
+            if isinstance(error, InstallCancelledError):
+                self._console("Installation cancelled" if install else "Start cancelled")
+            else:
+                self._console(f"{'Installation' if install else 'Start'} failed: {e}")
+            if install:
+                self._emit_event(
+                    ServerInstalled(
+                        False,
+                        time.monotonic() - started,
+                        self.config.server_type,
+                        self.version,
+                        error,
+                    )
+                )
+            if error is e:
+                raise
+            raise error from e
+        if install:
+            self._emit_event(
+                ServerInstalled(
+                    True, time.monotonic() - started, self.config.server_type, self.version
+                )
+            )
+
+    def _install_on_first_start(self, cancel: threading.Event) -> None:
+        if self.catalog is None:
+            raise ServerNotInstalledError(
+                f"Server {self.name!r} is not installed and there is no version catalog to install it"
+            )
+        url = self.catalog.download_url(self.config.server_type, self.version)
+        self._console(f"Installing {self.config.server_type.label} {self.version}…")
+        self._install_files(url, cancel=cancel, log=self._console)
+        if cancel.is_set():
+            raise InstallCancelledError(f"Installation of server {self.name!r} cancelled")
+        self.config.installed = True
+        self._config_changed()
+        self._console("Installation complete")
+
+    def _use_java(self, runtime: JavaRuntime) -> None:
+        self._java_runtime = runtime
+        self._java_override = str(runtime.path)
+        vendor = "Temurin" if runtime.managed else (runtime.vendor or "Java")
+        self._console(f"Using Java {runtime.major} ({vendor} {runtime.version})")
+
+    def _prepare_java(self, cancel: threading.Event) -> None:
+        """Pick the Java for this start, moving a non-working configured Java to ``auto``."""
+        assert self.java is not None
+        requirement = self.java.requirement(self.version, self.config.server_type)
+        required = requirement.major
+        previous = self.config.java_path
+        switched = False
+        if previous != JAVA_AUTO:
+            runtime = probe_java(previous)
+            if runtime is not None and java_satisfies(runtime.major, required):
+                if required <= 8 < runtime.major:
+                    self._console(
+                        f"Warning: Minecraft {requirement.minecraft_version} is made for Java 8, "
+                        f"{previous} is Java {runtime.major}: it may not work"
+                    )
+                self._use_java(runtime)
+                return
+            found = runtime.major if runtime is not None else None
+            try:
+                self.java.platform()
+            except UnsupportedPlatformError as e:
+                raise self._java_error(previous, found, required) from e
+            if found is None:
+                self._console(
+                    f"Java {previous!r} not found: switching to automatic Java "
+                    f"(Minecraft {requirement.minecraft_version} requires Java {required})"
+                )
+            else:
+                self._console(
+                    f"Java {found} ({runtime.path}) is not compatible with Minecraft "
+                    f"{requirement.minecraft_version} (requires Java {required}): "
+                    "switching to automatic Java"
+                )
+            self.config.java_path = JAVA_AUTO
+            self._config_changed()
+            switched = True
+            self._emit_event(
+                JavaSwitchedToAuto(
+                    JavaSwitchReason.MISSING if found is None else JavaSwitchReason.INCOMPATIBLE,
+                    required,
+                    found,
+                    previous,
+                )
+            )
+
+        runtime = self.java.find(required)
+        if runtime is None:
+            if self._state is ServerState.STARTING:
+                self._call_in_loop(self._set_state, ServerState.INSTALLING)
+            try:
+                runtime = self._ensure_java(required, cancel=cancel, log=self._console)
+            except UnsupportedPlatformError as e:
+                if not switched:
+                    raise
+                # No automatic Java here after all: keep the user's setting.
+                self.config.java_path = previous
+                self._config_changed()
+                probed = probe_java(previous)
+                raise self._java_error(previous, probed.major if probed else None, required) from e
+        self._use_java(runtime)
+
+    def _java_error(self, path: str, found: int | None, required: int) -> Exception:
+        if found is None:
+            return JavaNotFoundError(
+                f"Java {path!r} not found and there is no automatic Java for this system: "
+                f"set the path of a Java {required}+ executable"
+            )
+        return IncompatibleJavaError(
+            f"Java {found} ({path}) is too old: Minecraft {self.version} requires Java "
+            f"{required}+ and there is no automatic Java for this system",
+            required=required,
+            found=found,
+            path=path,
+        )
+
+    def _terminate_installer(self) -> None:
+        process = self._installer_process
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+
+    def _cancel_preparation(self) -> bool:
+        """Cancel a running installation/Java download; ``False`` if none is running."""
+        cancel = self._cancel
+        if cancel is None or self._process is not None:
+            return False
+        cancel.set()
+        self._terminate_installer()
+        return True
 
     async def _read_output(self, process: asyncio.subprocess.Process) -> None:
         assert process.stdout is not None
@@ -348,7 +719,43 @@ class MinecraftServer:
         returncode = await process.wait()
         await asyncio.gather(reader, return_exceptions=True)
         logger.info("Server %s exited with code %s", self.id, returncode)
+        retry = False
+        if returncode not in (0, None) and self._state is ServerState.STARTING:
+            retry = self._diagnose_exit()
         self._finish(returncode)
+        if retry:
+            self._java_retried = True
+            try:
+                await self._launch()
+            except Exception as e:  # noqa: BLE001 - reported in the console and the log
+                logger.exception("Restart of %r with automatic Java failed", self)
+                self._log(f"Restart with automatic Java failed: {e}")
+
+    def _diagnose_exit(self) -> bool:
+        """Look for an ``UnsupportedClassVersionError``; ``True`` to restart with automatic Java."""
+        required = diagnose_java_error(self.output)
+        if required is None:
+            return False
+        previous = self.config.java_path
+        retry = self.java is not None and previous != JAVA_AUTO and not self._java_retried
+        if retry:
+            found = self._java_runtime.major if self._java_runtime else None
+            self._log(
+                f"The server needs Java {required}: switching to automatic Java and restarting"
+            )
+            self.config.java_path = JAVA_AUTO
+            self._config_changed()
+            self._notify(
+                self._event_listeners,
+                JavaSwitchedToAuto(
+                    JavaSwitchReason.CLASS_VERSION, required, found, previous, restarting=True
+                ),
+            )
+        else:
+            self._log(f"The server needs Java {required} or newer")
+        self._exit_diagnosis = JavaExitDiagnosis(required, retry)
+        self._notify(self._event_listeners, self._exit_diagnosis)
+        return retry
 
     def _finish(self, returncode: int | None) -> None:
         self._returncode = returncode
@@ -376,9 +783,16 @@ class MinecraftServer:
         await process.stdin.drain()
 
     async def stop(self, timeout: float | None = 60) -> int | None:
-        """Gracefully stop the server, killing it if it doesn't exit within ``timeout`` seconds."""
+        """Gracefully stop the server, killing it if it doesn't exit within ``timeout`` seconds.
+
+        While ``INSTALLING`` the downloads and installer are cancelled
+        (partial files removed) and the server stays not installed.
+        """
         if not self.is_active:
             raise ServerNotRunningError(f"Server {self.name!r} is not running")
+        if self._cancel_preparation():
+            self._set_state(ServerState.STOPPING)
+            return await self.wait()
         if self._state is not ServerState.STOPPING:
             try:
                 await self.send_command(self.STOP_COMMAND)
@@ -391,7 +805,10 @@ class MinecraftServer:
             return await self.kill()
 
     async def kill(self) -> int | None:
-        """Terminate the server process immediately."""
+        """Terminate the server process immediately (or cancel the installation)."""
+        if self._cancel_preparation():
+            self._set_state(ServerState.STOPPING)
+            return await self.wait()
         process = self._process
         if process is None:
             raise ServerNotRunningError(f"Server {self.name!r} is not running")

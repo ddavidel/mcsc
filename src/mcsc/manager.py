@@ -30,7 +30,7 @@ from mcsc.backup import (
     is_backup_file_name,
     read_manifest,
 )
-from mcsc.config import ServerConfig, ServerType
+from mcsc.config import JAVA_AUTO, ServerConfig, ServerType
 from mcsc.exceptions import (
     BackupError,
     IncompatibleBackupError,
@@ -38,9 +38,11 @@ from mcsc.exceptions import (
     InvalidServerFolderError,
     ServerBusyError,
     ServerNotFoundError,
+    ServerNotInstalledError,
     ServerRunningError,
 )
 from mcsc.folders import FORGE_LIBRARIES, find_server_jar
+from mcsc.java import JavaManager
 from mcsc.servers import SERVER_CLASSES, ForgeServer, MinecraftServer, server_from_config
 from mcsc.system import suggested_ram_gb
 from mcsc.versions import VersionCatalog
@@ -77,8 +79,12 @@ class ServerManager:
     ``servers_dir/../backups``), outside the server folders so they are never
     included in later backups. ``app_version`` is written to backup manifests.
 
+    Java runtimes are downloaded on demand into ``java_dir`` (default
+    ``servers_dir/../java``, see :class:`mcsc.JavaManager`, :attr:`java`) and
+    shared by all servers; they are never removed automatically.
+
     Backup, restore, export and version change require the server to be
-    stopped. Only one backup, restore, export, version change or delete may run
+    stopped and installed. Only one backup, restore, export, version change or delete may run
     on a server at a time; while one runs the server can't be started
     (:class:`~mcsc.exceptions.ServerBusyError`).
     """
@@ -93,6 +99,8 @@ class ServerManager:
         backups_dir: str | os.PathLike[str] | None = None,
         app_version: str | None = None,
         backup_exclude: Iterable[str] = DEFAULT_EXCLUDE,
+        java_dir: str | os.PathLike[str] | None = None,
+        java: JavaManager | None = None,
     ) -> None:
         self.servers_dir = Path(servers_dir)
         self.registry_file = Path(registry_file) if registry_file else self.servers_dir / "servers.json"
@@ -101,8 +109,12 @@ class ServerManager:
         self.backups_dir = Path(backups_dir) if backups_dir else self.servers_dir.parent / "backups"
         self.app_version = app_version
         self.backup_exclude = tuple(backup_exclude)
+        self.java = java or JavaManager(
+            Path(java_dir) if java_dir else self.servers_dir.parent / "java"
+        )
         self._servers: dict[str, MinecraftServer] = {}
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
 
     # -------------------------------------------------------------- access
 
@@ -122,7 +134,7 @@ class ServerManager:
 
     @property
     def active_servers(self) -> list[MinecraftServer]:
-        """Servers with a running process."""
+        """Servers installing or with a running process (any state but ``STOPPED``)."""
         return [s for s in self._servers.values() if s.is_active]
 
     @property
@@ -157,6 +169,22 @@ class ServerManager:
     def _resolve(self, server: MinecraftServer | str) -> MinecraftServer:
         return self.get(server) if isinstance(server, str) else server
 
+    def _new_server(self, config: ServerConfig) -> MinecraftServer:
+        """Server object wired to this manager (Java, catalog, saving config changes)."""
+        server_id = config.id
+
+        def on_config_changed() -> None:
+            if server_id in self._servers:
+                self.save()
+
+        return server_from_config(
+            config,
+            output_buffer=self.output_buffer,
+            java=self.java,
+            catalog=self.catalog,
+            on_config_changed=on_config_changed,
+        )
+
     # --------------------------------------------------------- persistence
 
     def load(self) -> list[MinecraftServer]:
@@ -174,22 +202,21 @@ class ServerManager:
                 if config.path is None:
                     config.path = self.servers_dir / config.id
                 if config.id not in self._servers:
-                    self._servers[config.id] = server_from_config(
-                        config, output_buffer=self.output_buffer
-                    )
+                    self._servers[config.id] = self._new_server(config)
             except Exception:  # noqa: BLE001 - one broken entry must not hide the others
                 logger.exception("Can't load server %s", key)
         logger.info("Loaded %d servers from %s", len(self._servers), self.registry_file)
         return self.servers
 
     def save(self) -> None:
-        """Write all server configs to the registry file (atomically)."""
-        self.registry_file.parent.mkdir(parents=True, exist_ok=True)
-        data = {s.id: s.config.to_dict() for s in self._servers.values()}
-        tmp = self.registry_file.with_name(self.registry_file.name + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as file:
-            json.dump(data, file, indent=4)
-        os.replace(tmp, self.registry_file)
+        """Write all server configs to the registry file (atomically). Thread-safe."""
+        with self._save_lock:
+            self.registry_file.parent.mkdir(parents=True, exist_ok=True)
+            data = {s.id: s.config.to_dict() for s in list(self._servers.values())}
+            tmp = self.registry_file.with_name(self.registry_file.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as file:
+                json.dump(data, file, indent=4)
+            os.replace(tmp, self.registry_file)
 
     # ----------------------------------------------------------- mutations
 
@@ -199,7 +226,7 @@ class ServerManager:
             config.path = self.servers_dir / config.id
         if config.id in self._servers:
             raise ValueError(f"Server {config.id!r} already registered")
-        server = server_from_config(config, output_buffer=self.output_buffer)
+        server = self._new_server(config)
         self._servers[config.id] = server
         self.save()
         return server
@@ -212,13 +239,25 @@ class ServerManager:
         *,
         accept_eula: bool = False,
         ram_gb: int | None = None,
+        install: bool = False,
         **config_options: Any,
     ) -> MinecraftServer:
-        """Download, install and register a new server. Blocking.
+        """Register a new server; its files are downloaded on its first start.
 
-        ``config_options`` are passed to :class:`ServerConfig` (port, java_path, ...).
-        The server can only start once the EULA is accepted, either here or
-        later with :meth:`MinecraftServer.accept_eula`.
+        Nothing is downloaded: the version is checked against the catalog, the
+        folder created, ``eula.txt`` written if ``accept_eula`` and the server
+        saved with ``installed=False``. :meth:`MinecraftServer.start` then
+        downloads Java (if needed) and the server files, in the ``INSTALLING``
+        state. Until then backup, export and version change raise
+        :class:`ServerNotInstalledError`.
+
+        ``install=True`` downloads and installs right away (blocking, the
+        behaviour of mcsc < 0.4); a failed install leaves nothing behind.
+
+        ``config_options`` are passed to :class:`ServerConfig` (port,
+        java_path, ...); ``java_path`` defaults to ``"auto"``. The server can
+        only start once the EULA is accepted, either here or later with
+        :meth:`MinecraftServer.accept_eula`.
         """
         name = name.strip()
         if not name:
@@ -236,11 +275,15 @@ class ServerManager:
             **config_options,
         )
         config.path = self.servers_dir / config.id
-        server = server_from_config(config, output_buffer=self.output_buffer)
+        config.installed = False
+        server = self._new_server(config)
 
         config.path.mkdir(parents=True)
         try:
-            server.install(url, accept_eula=accept_eula)
+            if install:
+                server.install(url, accept_eula=accept_eula)
+            elif accept_eula:
+                server.accept_eula()
         except BaseException:
             shutil.rmtree(config.path, ignore_errors=True)
             raise
@@ -251,7 +294,7 @@ class ServerManager:
         return server
 
     async def create_async(self, *args: Any, **kwargs: Any) -> MinecraftServer:
-        """:meth:`create` in a worker thread, so the event loop isn't blocked."""
+        """:meth:`create` in a worker thread, so the event loop isn't blocked (useful with ``install=True``)."""
         return await asyncio.to_thread(self.create, *args, **kwargs)
 
     def delete(
@@ -290,7 +333,12 @@ class ServerManager:
 
     @contextmanager
     def _hold(
-        self, server: MinecraftServer, operation: str, *, require_stopped: bool = False
+        self,
+        server: MinecraftServer,
+        operation: str,
+        *,
+        require_stopped: bool = False,
+        require_installed: bool = False,
     ) -> Iterator[None]:
         """Mark ``server`` busy with ``operation`` (one operation per server at a time)."""
         with self._lock:
@@ -301,6 +349,11 @@ class ServerManager:
             if require_stopped and server.is_active:
                 raise ServerRunningError(
                     f"Can't {operation} server {server.name!r} while it's {server.state}"
+                )
+            if require_installed and not server.installed:
+                raise ServerNotInstalledError(
+                    f"Can't {operation} server {server.name!r}: it isn't installed yet, "
+                    "start it once to install it"
                 )
             server._operation = operation
         try:
@@ -351,7 +404,7 @@ class ServerManager:
         Raises :class:`ServerRunningError` if the server is not stopped.
         """
         server = self._resolve(server)
-        with self._hold(server, "backup", require_stopped=True):
+        with self._hold(server, "backup", require_stopped=True, require_installed=True):
             return self._write_backup(server, BackupKind(kind), progress=progress)
 
     async def backup_async(
@@ -364,7 +417,7 @@ class ServerManager:
         """:meth:`backup` in a worker thread. ``progress`` is called from that thread."""
         server = self._resolve(server)
         kind = BackupKind(kind)
-        with self._hold(server, "backup", require_stopped=True):
+        with self._hold(server, "backup", require_stopped=True, require_installed=True):
             return await asyncio.to_thread(self._write_backup, server, kind, progress=progress)
 
     def list_backups(self, server: MinecraftServer | str) -> list[Backup]:
@@ -461,6 +514,7 @@ class ServerManager:
         shutil.rmtree(old, ignore_errors=True)
 
         server.config.version = manifest.version
+        server.config.installed = True
         if server.id in self._servers:
             self.save()
         logger.info("Restored %r from %s", server, archive)
@@ -517,6 +571,7 @@ class ServerManager:
         check_free_space(
             server.path, server.CHANGE_VERSION_FREE_SPACE, "changing the server version"
         )
+        server._prepare_version_change(version)
         safety = (
             self._write_backup(server, BackupKind.BEFORE_UPGRADE, progress=progress)
             if backup
@@ -593,7 +648,9 @@ class ServerManager:
         :class:`DownloadError` or :class:`InstallError`.
         """
         server = self._resolve(server)
-        with self._hold(server, "change version", require_stopped=True):
+        with self._hold(
+            server, "change version", require_stopped=True, require_installed=True
+        ):
             return self._change_version(server, version, backup, progress)
 
     async def change_version_async(
@@ -606,7 +663,9 @@ class ServerManager:
     ) -> Backup | None:
         """:meth:`change_version` in a worker thread. ``progress`` is called from that thread."""
         server = self._resolve(server)
-        with self._hold(server, "change version", require_stopped=True):
+        with self._hold(
+            server, "change version", require_stopped=True, require_installed=True
+        ):
             return await asyncio.to_thread(self._change_version, server, version, backup, progress)
 
     def _recover_version_change(self, server: MinecraftServer) -> bool:
@@ -657,7 +716,7 @@ class ServerManager:
         the server is not stopped.
         """
         server = self._resolve(server)
-        with self._hold(server, "export", require_stopped=True):
+        with self._hold(server, "export", require_stopped=True, require_installed=True):
             return self._export(server, Path(dest), progress)
 
     async def export_async(
@@ -669,7 +728,7 @@ class ServerManager:
     ) -> BackupManifest:
         """:meth:`export` in a worker thread."""
         server = self._resolve(server)
-        with self._hold(server, "export", require_stopped=True):
+        with self._hold(server, "export", require_stopped=True, require_installed=True):
             return await asyncio.to_thread(self._export, server, Path(dest), progress)
 
     # --------------------------------------------------------------- import
@@ -695,16 +754,17 @@ class ServerManager:
 
     @staticmethod
     def _java_path(java_path: Any) -> str:
-        """Keep an archived java path only if it exists on this machine."""
+        """Keep an archived java path only if it exists on this machine, else ``"auto"``."""
         if not isinstance(java_path, str) or not java_path:
-            return "java"
-        if java_path == "java" or shutil.which(java_path) or Path(java_path).is_file():
+            return JAVA_AUTO
+        if java_path in (JAVA_AUTO, "java") or shutil.which(java_path) or Path(java_path).is_file():
             return java_path
-        logger.info("Java %r from the archive not found here, using 'java'", java_path)
-        return "java"
+        logger.info("Java %r from the archive not found here, using automatic Java", java_path)
+        return JAVA_AUTO
 
     def _add_installed(self, config: ServerConfig, accept_eula: bool) -> MinecraftServer:
-        server = server_from_config(config, output_buffer=self.output_buffer)
+        config.installed = True
+        server = self._new_server(config)
         if accept_eula:
             server.accept_eula()
         elif server.eula_path.is_file():
@@ -847,7 +907,9 @@ class ServerManager:
         Call it at startup, after :meth:`load` and before any operation. A
         server folder lost in the middle of a restore swap is recovered from
         its ``.old`` copy; an interrupted :meth:`change_version` is rolled back
-        (or just cleaned up if it had completed). Returns the removed paths.
+        (or just cleaned up if it had completed). Partial downloads of servers
+        not installed yet and of Java runtimes are removed (installed runtimes
+        are never touched). Returns the removed paths.
         """
         removed: list[Path] = []
 
@@ -879,6 +941,14 @@ class ServerManager:
                 else:
                     logger.warning("Recovering %s from an interrupted restore", path)
                     old.rename(path)
+        for server in self._servers.values():
+            if server.installed or server.is_active:
+                continue
+            for folder in {server.path, server.server_dir}:
+                if folder.is_dir():
+                    for path in folder.glob("*.part"):
+                        remove(path)
+        removed += self.java.cleanup_partial()
         for server in list(self._servers.values()):
             try:
                 with self._hold(server, "change version"):

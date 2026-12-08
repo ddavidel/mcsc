@@ -19,13 +19,16 @@ def manager(tmp_path, catalog):
     return ServerManager(tmp_path / "servers", catalog=catalog)
 
 
-def test_create_installs_and_persists(manager, no_download):
-    server = manager.create("Survival", "1.21.4", ServerType.PAPER, accept_eula=True, ram_gb=3)
+def test_create_install_now_installs_and_persists(manager, no_download):
+    server = manager.create(
+        "Survival", "1.21.4", ServerType.PAPER, accept_eula=True, ram_gb=3, install=True
+    )
 
     assert isinstance(server, PaperServer)
     assert no_download == ["https://example.invalid/paper.jar"]
     assert server.jar_path.read_bytes() == b"jar"
     assert server.eula_accepted
+    assert server.installed
     assert server in manager
 
     reloaded = ServerManager(manager.servers_dir, catalog=manager.catalog)
@@ -35,7 +38,7 @@ def test_create_installs_and_persists(manager, no_download):
 
 
 def test_create_fabric(manager, no_download):
-    server = manager.create("Modded", "1.21.4", ServerType.FABRIC, accept_eula=True)
+    server = manager.create("Modded", "1.21.4", ServerType.FABRIC, accept_eula=True, install=True)
     assert isinstance(server, FabricServer)
     assert no_download == ["https://example.invalid/fabric.jar"]
     assert server.jar_path.read_bytes() == b"jar"
@@ -67,7 +70,7 @@ def test_failed_install_cleans_up(manager, monkeypatch):
 
     monkeypatch.setattr("mcsc.servers.base.download_file", boom)
     with pytest.raises(RuntimeError):
-        manager.create("X", "1.21.4")
+        manager.create("X", "1.21.4", install=True)
     assert list(manager.servers_dir.iterdir()) == []
     assert len(manager) == 0
 
