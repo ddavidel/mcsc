@@ -123,3 +123,27 @@ class IncompatibleBackupError(BackupError):
 
 class InvalidServerFolderError(MCSCError):
     """The folder doesn't look like a Minecraft server that can be imported."""
+
+
+class AddonError(MCSCError):
+    """A mod/plugin operation failed. ``filename`` is the ``.jar`` involved, if any."""
+
+    def __init__(self, message: str, *, filename: str | None = None) -> None:
+        super().__init__(message)
+        self.filename = filename
+
+
+class InvalidAddonError(AddonError):
+    """Not a valid mod/plugin: not a ``.jar``, not a zip archive, or a file name with folders/``..``."""
+
+
+class AddonExistsError(AddonError, FileExistsError):
+    """A mod/plugin with the same file name is already installed (pass ``overwrite=True`` to replace it)."""
+
+
+class AddonNotFoundError(AddonError, FileNotFoundError):
+    """No mod/plugin with this file name is installed."""
+
+
+class AddonsNotSupportedError(AddonError):
+    """The server type doesn't load mods or plugins (e.g. Vanilla)."""

@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from mcsc.addons import AddonKind
 from mcsc.config import ServerType
 from mcsc.download import ProgressLog, download_file
 from mcsc.exceptions import InstallCancelledError, InstallError, UnsupportedVersionError
@@ -32,6 +33,7 @@ class ForgeServer(MinecraftServer):
     """
 
     server_type = ServerType.FORGE
+    addon_kind = AddonKind.MOD
     INSTALLER_NAME = "forge-installer.jar"
     INSTALL_DIR = "server"
 
@@ -46,6 +48,10 @@ class ForgeServer(MinecraftServer):
     @property
     def mods_dir(self) -> Path:
         return self.server_dir / "mods"
+
+    @property
+    def addons_dir(self) -> Path:
+        return self.mods_dir
 
     def _install_files(
         self,

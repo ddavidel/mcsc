@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from mcsc.addons import AddonKind
 from mcsc.config import ServerType
 from mcsc.servers.base import MinecraftServer
 
@@ -15,7 +16,12 @@ class FabricServer(MinecraftServer):
     """
 
     server_type = ServerType.FABRIC
+    addon_kind = AddonKind.MOD
 
     @property
     def mods_dir(self) -> Path:
         return self.server_dir / "mods"
+
+    @property
+    def addons_dir(self) -> Path:
+        return self.mods_dir

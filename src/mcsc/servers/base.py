@@ -15,6 +15,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from mcsc import addons as _addons
+from mcsc.addons import Addon, AddonKind
 from mcsc.config import JAVA_AUTO, ServerConfig, ServerState, ServerType
 from mcsc.download import ProgressLog, download_file
 from mcsc.events import (
@@ -25,6 +27,7 @@ from mcsc.events import (
     ServerInstalled,
 )
 from mcsc.exceptions import (
+    AddonsNotSupportedError,
     DownloadError,
     EulaNotAcceptedError,
     IncompatibleJavaError,
@@ -95,6 +98,8 @@ class MinecraftServer:
     JAR_NAME: ClassVar[str] = "server.jar"
     CONFIG_FILES: ClassVar[tuple[str, ...]] = ("server.properties",)
     STOP_COMMAND: ClassVar[str] = "stop"
+    addon_kind: ClassVar[AddonKind | None] = None
+    """What the server loads from :attr:`addons_dir` (mods, plugins), ``None`` if nothing."""
 
     def __init__(
         self,
@@ -858,3 +863,69 @@ class MinecraftServer:
 
     def write_properties(self, values: dict[str, Any]) -> None:
         self.write_config("server.properties", values)
+
+    # --------------------------------------------------------- mods/plugins
+
+    @property
+    def addons_dir(self) -> Path | None:
+        """Folder of the mods/plugins (may not exist yet), ``None`` if the server type has none."""
+        return None
+
+    @property
+    def supports_addons(self) -> bool:
+        """The server type loads mods or plugins (see :attr:`addon_kind`)."""
+        return self.addon_kind is not None and self.addons_dir is not None
+
+    def _require_addons_dir(self) -> Path:
+        folder = self.addons_dir
+        if self.addon_kind is None or folder is None:
+            raise AddonsNotSupportedError(
+                f"{self.config.server_type.label} servers don't support mods or plugins"
+            )
+        return folder
+
+    def _check_can_change_addons(self) -> None:
+        self._check_not_busy()
+        if self.is_active:
+            raise ServerRunningError(
+                f"Can't change the {self.addon_kind}s of server {self.name!r} "
+                f"while it's {self.state}"
+            )
+
+    def list_addons(self) -> list[Addon]:
+        """Installed mods/plugins (``.jar`` files in :attr:`addons_dir`), by file name.
+
+        ``[]`` if the folder doesn't exist yet (servers create it on their
+        first start). Raises :class:`AddonsNotSupportedError` (e.g. Vanilla).
+        """
+        return _addons.list_addons(self._require_addons_dir())
+
+    def add_addon(self, source: str | os.PathLike[str], *, overwrite: bool = False) -> Addon:
+        """Copy the mod/plugin ``.jar`` ``source`` into :attr:`addons_dir`. Blocking.
+
+        The folder is created if missing; the copy is atomic (no partial
+        ``.jar`` on failure). Changes take effect on the next start.
+
+        Raises :class:`AddonsNotSupportedError`, :class:`ServerBusyError`,
+        :class:`ServerRunningError` (server not stopped),
+        :class:`InvalidAddonError`, :class:`AddonExistsError` (same file name
+        installed and ``overwrite`` is ``False``), :class:`FileNotFoundError`
+        or :class:`OSError`.
+        """
+        folder = self._require_addons_dir()
+        self._check_can_change_addons()
+        return _addons.copy_addon(source, folder, overwrite=overwrite)
+
+    def remove_addon(self, filename: str) -> None:
+        """Delete the mod/plugin ``filename`` (a file name from :meth:`list_addons`).
+
+        Only the ``.jar`` is deleted: plugin data folders are kept.
+
+        Raises :class:`AddonsNotSupportedError`, :class:`ServerBusyError`,
+        :class:`ServerRunningError`, :class:`InvalidAddonError` (name with
+        folders or ``..``), :class:`AddonNotFoundError` or :class:`OSError`
+        (e.g. file locked).
+        """
+        folder = self._require_addons_dir()
+        self._check_can_change_addons()
+        _addons.delete_addon(folder, filename)
