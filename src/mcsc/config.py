@@ -61,6 +61,10 @@ class ServerConfig:
     (the one on ``PATH``) or the path of a ``java`` executable.
     ``installed`` is ``False`` until the server files have been downloaded
     (it happens on the first :meth:`~mcsc.MinecraftServer.start`).
+    ``port`` and ``address`` are the initial values of ``server-port`` and
+    ``server-ip``, written to ``server.properties`` on start if missing there.
+    From then on that file is the source of truth: read the current values
+    from :attr:`mcsc.MinecraftServer.port` and :attr:`mcsc.MinecraftServer.address`.
     """
 
     name: str

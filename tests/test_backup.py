@@ -150,6 +150,11 @@ def test_archive_round_trip(server, tmp_path):
     assert hashes(target) == expected
 
 
+def test_manifest_port_comes_from_server_properties(server, tmp_path):
+    (server.path / "server.properties").write_text("server-port=25580\n")
+    assert create_archive(server, tmp_path / "b.zip").server["port"] == 25580
+
+
 def test_manifest_round_trip():
     manifest = BackupManifest(kind=BackupKind.AUTOMATIC, server={"name": "a", "version": "1", "server_type": 2})
     again = BackupManifest.from_dict(json.loads(json.dumps(manifest.to_dict())))

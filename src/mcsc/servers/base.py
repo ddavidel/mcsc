@@ -40,7 +40,7 @@ from mcsc.exceptions import (
     ServerRunningError,
     UnsupportedPlatformError,
 )
-from mcsc.files import read_config_file, write_config_file
+from mcsc.files import append_properties, read_config_file, read_properties, write_config_file
 from mcsc.java import JavaRuntime, diagnose_java_error, java_satisfies, probe_java
 from mcsc.monitor import ProcessMonitor
 from mcsc.system import NO_WINDOW_FLAGS
@@ -174,8 +174,57 @@ class MinecraftServer:
         return self.server_dir / self.JAR_NAME
 
     @property
+    def port(self) -> int:
+        """Port the server listens on: ``server-port`` of ``server.properties``.
+
+        ``config.port`` if the file or the key is missing, or the value isn't a valid port.
+        """
+        value = self._network_properties().get("server-port", "")
+        try:
+            port = int(value)
+        except ValueError:
+            return self.config.port
+        return port if 1 <= port <= 65535 else self.config.port
+
+    @property
+    def address(self) -> str | None:
+        """Address the server binds to (``None``: all interfaces): ``server-ip`` of ``server.properties``.
+
+        ``config.address`` if the file or the key is missing.
+        """
+        value = self._network_properties().get("server-ip")
+        if value is None:
+            return self.config.address
+        # Java escapes colons when it saves the file (IPv6: "\\:\\:1")
+        return value.replace("\\", "") or None
+
+    @property
     def socket_address(self) -> str:
-        return f"{self.config.address or '0.0.0.0'}:{self.config.port}"
+        return f"{self.address or '0.0.0.0'}:{self.port}"
+
+    def _network_properties(self) -> dict[str, str]:
+        """``server.properties`` for :attr:`port` and :attr:`address`, ``{}`` if it can't be read."""
+        try:
+            # A badly encoded motd must not hide the port
+            return read_properties(self.config_file_path("server.properties"), errors="replace")
+        except OSError:
+            return {}
+
+    def _write_missing_network_properties(self) -> None:
+        """Add ``server-port`` / ``server-ip`` from the config to ``server.properties`` if missing.
+
+        Only matters before the first start: then the server writes every key itself.
+        """
+        path = self.config_file_path("server.properties")
+        existing = read_properties(path, errors="replace") if path.is_file() else {}
+        missing: dict[str, Any] = {}
+        if "server-port" not in existing:
+            missing["server-port"] = self.config.port
+        if self.config.address and "server-ip" not in existing:
+            missing["server-ip"] = self.config.address
+        if missing:
+            append_properties(path, missing)
+            logger.info("Added %s to server.properties of server %s", missing, self.id)
 
     @property
     def state(self) -> ServerState:
@@ -527,6 +576,7 @@ class MinecraftServer:
                 if cancel.is_set():
                     raise InstallCancelledError(f"Start of server {self.name!r} cancelled")
 
+            self._write_missing_network_properties()
             command = self.build_command()
             self._set_state(ServerState.STARTING)
             logger.info("Starting %r: %s", self, command)

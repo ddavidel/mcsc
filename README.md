@@ -107,6 +107,13 @@ data = server.read_config("spigot.yml")
 server.write_config("spigot.yml", data)
 ```
 
+`server.properties` is the source of truth for the network settings: `server.port`,
+`server.address` (`None`: all interfaces) and `server.socket_address` read `server-port` and
+`server-ip` from it, falling back to `server.config` if the file or the key is missing or the
+port is invalid. `create(port=25570, address=...)` sets the initial values: they are added to
+the file on start if missing there, and existing values are never overwritten. To change the
+port later, edit `server-port` in `server.properties`, not `server.config.port`.
+
 ### Mods and plugins
 
 Forge and Fabric servers load mods from their `mods` folder (`server/mods` for Forge), Paper
