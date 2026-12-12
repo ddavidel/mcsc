@@ -9,10 +9,13 @@ from typing import Any
 import yaml
 
 
-def read_properties(path: Path) -> dict[str, str]:
-    """Parse a Java ``.properties`` file (``key=value`` lines, ``#`` comments)."""
+def read_properties(path: Path, *, errors: str = "strict") -> dict[str, str]:
+    """Parse a Java ``.properties`` file (``key=value`` lines, ``#`` comments).
+
+    ``errors`` is the :func:`open` policy for bytes that aren't valid UTF-8.
+    """
     result: dict[str, str] = {}
-    with open(path, encoding="utf-8") as file:
+    with open(path, encoding="utf-8", errors=errors) as file:
         for raw in file:
             line = raw.strip()
             if not line or line.startswith(("#", "!")):
@@ -40,6 +43,21 @@ def write_properties(path: Path, values: dict[str, Any]) -> None:
             if isinstance(value, bool):
                 value = str(value).lower()
             file.write(f"{key}={value}\n")
+
+
+def append_properties(path: Path, values: dict[str, Any]) -> None:
+    """Add ``key=value`` lines at the end of the file (created if missing).
+
+    Unlike :func:`write_properties`, the existing content is left untouched.
+    """
+    path = Path(path)
+    content = path.read_bytes() if path.exists() else b""
+    newline = "\r\n" if b"\r\n" in content else "\n"
+    lines = "".join(f"{key}={value}{newline}" for key, value in values.items())
+    if content and not content.endswith(b"\n"):
+        lines = newline + lines
+    with open(path, "ab") as file:
+        file.write(lines.encode("utf-8"))
 
 
 def read_yaml(path: Path) -> Any:

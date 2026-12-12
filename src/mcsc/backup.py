@@ -180,7 +180,7 @@ class BackupManifest:
                 "version": config.version,
                 "server_type": int(config.server_type),
                 "ram_gb": config.ram_gb,
-                "port": config.port,
+                "port": server.port,
                 "jvm_args": list(config.jvm_args),
                 "java_path": config.java_path,
             },

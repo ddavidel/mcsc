@@ -101,6 +101,78 @@ def test_properties_roundtrip(fake_server):
     assert fake_server.available_config_files() == ["server.properties"]
 
 
+def test_network_settings_fall_back_to_config(fake_server):
+    fake_server.config.port = 25570
+    assert (fake_server.port, fake_server.address) == (25570, None)
+    assert fake_server.socket_address == "0.0.0.0:25570"
+
+    fake_server.config.address = "10.0.0.1"
+    fake_server.write_properties({"motd": "Hello"})
+    assert fake_server.socket_address == "10.0.0.1:25570"
+
+
+def test_network_settings_come_from_server_properties(fake_server):
+    fake_server.config.address = "10.0.0.1"
+    fake_server.write_properties({"server-port": 25580, "server-ip": "127.0.0.1"})
+    assert fake_server.port == 25580
+    assert fake_server.address == "127.0.0.1"
+    assert fake_server.socket_address == "127.0.0.1:25580"
+
+    fake_server.write_properties({"server-port": 25580, "server-ip": ""})
+    assert fake_server.address is None
+    assert fake_server.socket_address == "0.0.0.0:25580"
+
+    with pytest.raises(AttributeError):
+        fake_server.port = 1
+    with pytest.raises(AttributeError):
+        fake_server.address = "x"
+
+
+@pytest.mark.parametrize("value", ["", "abc", "0", "-1", "65536", "25565.0"])
+def test_invalid_port_falls_back_to_config(fake_server, value):
+    fake_server.config.port = 25570
+    fake_server.write_properties({"server-port": value})
+    assert fake_server.port == 25570
+
+
+def test_network_settings_with_java_escapes_and_bad_encoding(fake_server):
+    path = fake_server.server_dir / "server.properties"
+    path.write_bytes(b"motd=caff\xe8\nserver-ip=\\:\\:1\nserver-port=25580\n")
+    assert fake_server.port == 25580
+    assert fake_server.address == "::1"
+
+
+async def test_first_start_writes_port_and_address(fake_server):
+    fake_server.config.port = 25570
+    fake_server.config.address = "127.0.0.1"
+    await fake_server.start()
+    await fake_server.stop(timeout=10)
+    assert fake_server.read_properties() == {"server-port": "25570", "server-ip": "127.0.0.1"}
+
+
+async def test_start_adds_only_the_missing_keys(fake_server):
+    path = fake_server.server_dir / "server.properties"
+    original = b"#header\r\nmotd=caff\xe8\r\n\r\n# inner comment\r\nserver-ip="
+    path.write_bytes(original)
+    fake_server.config.port = 25570
+    fake_server.config.address = "127.0.0.1"
+    for _ in range(2):  # the second start has nothing to add
+        await fake_server.start()
+        await fake_server.stop(timeout=10)
+        assert path.read_bytes() == original + b"\r\nserver-port=25570\r\n"
+    assert fake_server.address is None
+
+
+async def test_start_never_overwrites_the_port(fake_server):
+    path = fake_server.server_dir / "server.properties"
+    path.write_bytes(b"server-port=25580\n")
+    fake_server.config.port = 25570
+    await fake_server.start()
+    await fake_server.stop(timeout=10)
+    assert path.read_bytes() == b"server-port=25580\n"
+    assert fake_server.port == 25580
+
+
 def test_config_path_cannot_escape(fake_server):
     with pytest.raises(ValueError):
         fake_server.config_file_path("../outside.txt")
