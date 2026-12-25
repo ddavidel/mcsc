@@ -41,6 +41,7 @@ from mcsc.exceptions import (
     ServerNotInstalledError,
     ServerRunningError,
 )
+from mcsc.files import atomic_write
 from mcsc.folders import FORGE_LIBRARIES, find_server_jar
 from mcsc.java import JavaManager
 from mcsc.servers import SERVER_CLASSES, ForgeServer, MinecraftServer, server_from_config
@@ -113,6 +114,8 @@ class ServerManager:
             Path(java_dir) if java_dir else self.servers_dir.parent / "java"
         )
         self._servers: dict[str, MinecraftServer] = {}
+        # Registry entries load() couldn't read, written back as they are by save()
+        self._unreadable: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._save_lock = threading.Lock()
 
@@ -188,7 +191,11 @@ class ServerManager:
     # --------------------------------------------------------- persistence
 
     def load(self) -> list[MinecraftServer]:
-        """Load servers from the registry file. Already loaded servers are kept as they are."""
+        """Load servers from the registry file. Already loaded servers are kept as they are.
+
+        Entries that can't be read (e.g. a server type added by a newer mcsc)
+        are skipped and logged, but :meth:`save` keeps them in the file.
+        """
         self.servers_dir.mkdir(parents=True, exist_ok=True)
         if not self.registry_file.exists():
             return self.servers
@@ -196,6 +203,7 @@ class ServerManager:
         with open(self.registry_file, encoding="utf-8") as file:
             data: dict[str, dict[str, Any]] = json.load(file)
 
+        self._unreadable = {}
         for key, entry in data.items():
             try:
                 config = ServerConfig.from_dict({"id": key, **entry})
@@ -205,6 +213,7 @@ class ServerManager:
                     self._servers[config.id] = self._new_server(config)
             except Exception:  # noqa: BLE001 - one broken entry must not hide the others
                 logger.exception("Can't load server %s", key)
+                self._unreadable[key] = entry
         logger.info("Loaded %d servers from %s", len(self._servers), self.registry_file)
         return self.servers
 
@@ -213,10 +222,8 @@ class ServerManager:
         with self._save_lock:
             self.registry_file.parent.mkdir(parents=True, exist_ok=True)
             data = {s.id: s.config.to_dict() for s in list(self._servers.values())}
-            tmp = self.registry_file.with_name(self.registry_file.name + ".tmp")
-            with open(tmp, "w", encoding="utf-8") as file:
-                json.dump(data, file, indent=4)
-            os.replace(tmp, self.registry_file)
+            data = {**self._unreadable, **data}
+            atomic_write(self.registry_file, json.dumps(data, indent=4))
 
     # ----------------------------------------------------------- mutations
 

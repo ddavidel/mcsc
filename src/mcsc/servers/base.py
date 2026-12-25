@@ -12,6 +12,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -127,6 +128,8 @@ class MinecraftServer:
         self._output_listeners: list[OutputListener] = []
         self._state_listeners: list[StateListener] = []
         self._event_listeners: list[EventListener] = []
+        # The event loop only keeps weak references to tasks
+        self._listener_tasks: set[asyncio.Future] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._cancel: threading.Event | None = None
         self._installer_process: subprocess.Popen[str] | None = None
@@ -311,9 +314,16 @@ class MinecraftServer:
             try:
                 result = listener(self, *args)
                 if inspect.isawaitable(result):
-                    asyncio.ensure_future(result)
+                    task = asyncio.ensure_future(result)
+                    self._listener_tasks.add(task)
+                    task.add_done_callback(partial(self._listener_done, listener))
             except Exception:  # noqa: BLE001 - a listener must not break the server
                 logger.exception("Listener %r failed", listener)
+
+    def _listener_done(self, listener: Callable[..., Any], task: asyncio.Future) -> None:
+        self._listener_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Listener %r failed", listener, exc_info=error)
 
     def _set_state(self, state: ServerState) -> None:
         old, self._state = self._state, state
@@ -827,11 +837,17 @@ class MinecraftServer:
         return self._returncode
 
     async def send_command(self, command: str) -> None:
-        """Write a console command to the server."""
+        """Write a console command to the server.
+
+        Raises :class:`ValueError` if ``command`` has more than one line: each
+        line would run as a separate command.
+        """
+        command = command.strip()
+        if "\n" in command or "\r" in command:
+            raise ValueError("A command must be a single line")
         process = self._process
         if process is None or process.stdin is None:
             raise ServerNotRunningError(f"Server {self.name!r} is not running")
-        command = command.strip()
         if command == self.STOP_COMMAND:
             self._set_state(ServerState.STOPPING)
         process.stdin.write((command + "\n").encode())

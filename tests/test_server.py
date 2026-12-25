@@ -1,6 +1,9 @@
 import asyncio
+import gc
+import logging
 import subprocess
 import sys
+import weakref
 
 import pytest
 
@@ -62,6 +65,49 @@ async def test_async_listener_is_scheduled(fake_server):
     await fake_server.start()
     await asyncio.wait_for(seen.wait(), 10)
     await fake_server.stop(timeout=10)
+
+
+async def test_async_listener_survives_garbage_collection(fake_server):
+    done = []
+
+    async def listener(srv, line):
+        # Nothing else references this future: only the server keeps the task alive
+        future = asyncio.get_running_loop().create_future()
+        ref = weakref.ref(future)
+        asyncio.get_running_loop().call_later(0.05, lambda: (f := ref()) and f.set_result(None))
+        await future
+        done.append(line)
+
+    fake_server._notify([listener], "x")
+    await asyncio.sleep(0)
+    gc.collect()
+    await asyncio.sleep(0.2)
+    assert done == ["x"]
+    assert not fake_server._listener_tasks
+
+
+async def test_async_listener_error_is_logged(fake_server, caplog):
+    async def listener(srv, line):
+        raise RuntimeError("boom")
+
+    with caplog.at_level(logging.ERROR, logger="mcsc"):
+        fake_server._notify([listener], "x")
+        await asyncio.sleep(0.05)
+    [record] = [r for r in caplog.records if r.name.startswith("mcsc")]
+    assert "boom" in str(record.exc_info[1])
+
+
+@pytest.mark.parametrize("command", ["say hi\nstop", "say hi\r\nstop", "say hi\rstop"])
+async def test_send_command_refuses_multiple_lines(fake_server, command):
+    await fake_server.start()
+    await wait_for_state(fake_server, ServerState.RUNNING)
+    with pytest.raises(ValueError):
+        await fake_server.send_command(command)
+    assert fake_server.state is ServerState.RUNNING
+    await fake_server.send_command("say ok\n")
+    await fake_server.stop(timeout=10)
+    assert "> say ok" in fake_server.output
+    assert "> say hi" not in fake_server.output
 
 
 async def test_stop_kills_hung_server(fake_server):
