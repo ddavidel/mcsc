@@ -125,3 +125,31 @@ def test_load_legacy_registry(tmp_path, catalog):
     servers = manager.load()
     assert [s.name for s in servers] == ["Old"]
     assert manager.get("abc").config.ram_gb == 4
+
+
+def test_save_keeps_unreadable_entries(manager, no_download):
+    server = manager.create("Ok", "1.21.4")
+    registry = json.loads(manager.registry_file.read_text())
+    broken = {
+        "future": {"name": "Future", "version": "9.9", "server_type": 99, "new_key": [1]},
+        "null": None,
+    }
+    manager.registry_file.write_text(json.dumps({**broken, **registry}))
+
+    reloaded = ServerManager(manager.servers_dir, catalog=manager.catalog)
+    assert [s.id for s in reloaded.load()] == [server.id]
+    reloaded.save()
+    assert json.loads(reloaded.registry_file.read_text()) == {**broken, **registry}
+
+    reloaded.delete(server.id)
+    assert json.loads(reloaded.registry_file.read_text()) == broken
+
+
+def test_repaired_entry_is_loaded_again(manager):
+    manager.servers_dir.mkdir()
+    manager.registry_file.write_text(json.dumps({"a": {"name": "A"}}))
+    assert manager.load() == []
+    manager.registry_file.write_text(json.dumps({"a": {"name": "A", "version": "1.21.4"}}))
+    assert [s.id for s in manager.load()] == ["a"]
+    manager.delete("a")
+    assert json.loads(manager.registry_file.read_text()) == {}

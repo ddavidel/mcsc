@@ -96,6 +96,12 @@ Forge servers are launched with Java directly using the installer's argument fil
 Fabric servers use the Fabric server launcher jar: it runs like a Vanilla jar and downloads the
 Minecraft server and the Fabric Loader libraries on first start. Mods go in `server.mods_dir`.
 
+`send_command` takes a single command: text with line breaks raises `ValueError`, since each
+line would run as a separate command.
+
+Entries of `servers.json` that `load()` can't read (e.g. a server type added by a newer mcsc) are
+skipped and logged, but stay in the file when the registry is saved.
+
 ### Config files
 
 ```python
@@ -106,6 +112,10 @@ server.write_properties(props)
 data = server.read_config("spigot.yml")
 server.write_config("spigot.yml", data)
 ```
+
+Files are written to `<name>.tmp` and renamed when complete, so a failed write never damages
+them. Saving a `.yml` file keeps its comments and changes only the values that differ (comments
+next to removed keys may be lost).
 
 `server.properties` is the source of truth for the network settings: `server.port`,
 `server.address` (`None`: all interfaces) and `server.socket_address` read `server-port` and
